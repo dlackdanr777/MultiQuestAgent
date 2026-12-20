@@ -378,6 +378,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingCapturePermissionRunnable: Runnable? = null
     private var isUiHideInProgress = false
     private var notificationPermissionRequestInFlight = false
+    private var isDeviceNameEditDirty = false
 
     private var lastRequestAtElapsedMs = 0L
     private var suppressAutoStartUntilElapsedMs = 0L
@@ -1150,10 +1151,8 @@ class MainActivity : AppCompatActivity() {
 
                 addTextChangedListener(object : TextWatcher {
                     override fun afterTextChanged(s: Editable?) {
-                        AgentNameStore.setDeviceName(
-                            this@MainActivity,
-                            s?.toString().orEmpty()
-                        )
+                        isDeviceNameEditDirty = true
+                        saveDeviceNameInput(s?.toString().orEmpty())
                     }
 
                     override fun beforeTextChanged(
@@ -1400,17 +1399,32 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         try {
-            if (::nameInput.isInitialized) {
-                AgentNameStore.setDeviceName(
-                    this,
-                    nameInput.text?.toString().orEmpty()
-                )
+            if (::nameInput.isInitialized && isDeviceNameEditDirty) {
+                saveDeviceNameInput(nameInput.text?.toString().orEmpty())
             }
         } catch (_: Exception) {
         }
 
         AgentUiState.isMainActivityVisible = false
         super.onPause()
+    }
+
+    private fun saveDeviceNameInput(value: String) {
+        val saved = if (value.isBlank()) {
+            AgentNameStore.clearDeviceNameResult(
+                context = this,
+                reason = "user_ui_clear"
+            ).saved
+        } else {
+            AgentNameStore.setDeviceNameResult(
+                context = this,
+                name = value,
+                reason = "user_ui_edit"
+            ).saved
+        }
+        if (saved) {
+            isDeviceNameEditDirty = false
+        }
     }
 
     override fun onDestroy() {

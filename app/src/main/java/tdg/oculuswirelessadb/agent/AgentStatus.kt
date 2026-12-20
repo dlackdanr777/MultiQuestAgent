@@ -96,11 +96,12 @@ object AgentStatus {
         rtspPort: Int
     ): String {
         val appContext = context.applicationContext
-        val deviceId = deviceId(appContext)
+        val deviceIdentity = StableDeviceId.snapshot(appContext)
+        val deviceId = deviceIdentity.deviceId
 
         val nameIdentity = AgentNameStore.getIdentity(appContext)
         val deviceName = nameIdentity.name.ifBlank {
-            "Quest3_${deviceId.take(4)}"
+            "Quest3_${deviceId.take(4).ifBlank { "UNAVAILABLE" }}"
         }
         val deviceNameSource = if (nameIdentity.isCustom) {
             "custom"
@@ -131,7 +132,16 @@ object AgentStatus {
             .put("deviceName", deviceName)
             .put("deviceNameSource", deviceNameSource)
             .put("deviceNameUpdatedAtMs", nameIdentity.updatedAtMs)
+            .put("deviceNameRevision", nameIdentity.revision)
+            .put(
+                "deviceNameExplicitlyCleared",
+                nameIdentity.explicitlyCleared
+            )
+            .put("deviceNameChangeReason", nameIdentity.changeReason)
             .put("deviceId", deviceId)
+            .put("deviceIdAvailable", deviceIdentity.available)
+            .put("deviceIdState", deviceIdentity.state)
+            .put("deviceIdReason", deviceIdentity.reason)
             .put("model", Build.MODEL ?: "")
             .put("serial", getSerial())
             .put("ip", ip)

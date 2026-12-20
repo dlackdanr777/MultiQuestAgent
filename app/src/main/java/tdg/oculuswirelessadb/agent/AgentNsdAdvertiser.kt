@@ -137,9 +137,10 @@ class AgentNsdAdvertiser(context: Context) {
 
     private fun beginRegistration(request: RegistrationRequest) {
         val serviceInfo = try {
-            val deviceId = AgentStatus.deviceId(appContext)
+            val identity = StableDeviceId.snapshot(appContext)
+            val deviceId = identity.deviceId
 
-            check(deviceId.isNotBlank()) {
+            check(identity.available && StableDeviceIdPolicy.isValidDeviceId(deviceId)) {
                 "Device ID is blank; NSD registration deferred"
             }
 

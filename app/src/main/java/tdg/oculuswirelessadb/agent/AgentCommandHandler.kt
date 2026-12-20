@@ -298,29 +298,73 @@ object AgentCommandHandler {
     ): AgentCommandResult {
         val json = parseBody(body) ?: return invalidJson()
         val newName = json.optString("deviceName", "").trim()
+        val explicitClear =
+            json.optBoolean("clear", false) ||
+                    json.optBoolean("explicitClear", false)
 
-        if (newName.isBlank()) {
+        if (newName.isBlank() && !explicitClear) {
             return error(
                 "bad_request",
-                "deviceName is required",
+                "deviceName is required unless clear is true",
+                400
+            )
+        }
+        if (
+            !explicitClear &&
+            AgentNamePolicy.normalizeName(newName) == null
+        ) {
+            return error(
+                "invalid_device_name",
+                "deviceName is blank or invalid",
                 400
             )
         }
 
-        val saved = AgentNameStore.setDeviceName(context, newName)
+        val result = if (explicitClear) {
+            AgentNameStore.clearDeviceNameResult(
+                context = context,
+                reason = json.optString(
+                    "clearReason",
+                    json.optString("reason", "explicit_clear")
+                )
+            )
+        } else {
+            AgentNameStore.setDeviceNameResult(
+                context = context,
+                name = newName,
+                reason = json.optString("reason", "manager_set")
+            )
+        }
 
-        return if (saved) {
+        return if (result.saved) {
+            val identity = result.identity
             completed(
                 JSONObject()
-                    .put("deviceName", AgentNameStore.getDeviceName(context))
-                    .put("deviceNameSource", "custom")
-                    .put("deviceNameUpdatedAtMs", AgentNameStore.getUpdatedAtMs(context))
+                    .put("deviceName", identity.name)
+                    .put(
+                        "deviceNameSource",
+                        if (identity.isCustom) "custom" else "generated"
+                    )
+                    .put("deviceNameUpdatedAtMs", identity.updatedAtMs)
+                    .put("deviceNameRevision", identity.revision)
+                    .put(
+                        "deviceNameExplicitlyCleared",
+                        identity.explicitlyCleared
+                    )
+                    .put("deviceNameChangeReason", identity.changeReason)
+                    .put("persistenceComplete", result.persistenceComplete)
+                    .put("persistenceFailureCount", result.failureCount)
             )
         } else {
             error(
-                code = "invalid_device_name",
-                message = "deviceName is blank or invalid",
-                httpCode = 400
+                code = if (newName.isBlank()) {
+                    "device_name_clear_save_failed"
+                } else {
+                    "device_name_save_failed"
+                },
+                message = "Device name could not be persisted",
+                httpCode = 500,
+                retryable = true
             )
         }
     }
