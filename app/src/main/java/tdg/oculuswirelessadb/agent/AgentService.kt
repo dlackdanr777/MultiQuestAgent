@@ -65,6 +65,7 @@ class AgentService : Service() {
         private const val RUNNING_GRACE_MS = 20_000L
         private const val STALE_RUNNING_FRAME_MS = 20_000L
         private const val ACTIVITY_LAUNCH_VERIFY_MS = 3_000L
+        private const val TRANSPORT_REPAIR_VERIFY_MS = 15_000L
 
         private const val SERVICE_START_CHECK_DELAY_MS = 12_000L
         private const val SCREEN_ON_CHECK_DELAY_MS = 4_000L
@@ -167,6 +168,18 @@ class AgentService : Service() {
 
     @Volatile
     private var lastRecoveryAtElapsedMs: Long = 0L
+
+    @Volatile
+    private var lastTransportRepairAtElapsedMs: Long = 0L
+
+    @Volatile
+    private var lastTransportRepairStreamGeneration: Int = 0
+
+    @Volatile
+    private var lastTransportRepairFrameCount: Long = 0L
+
+    @Volatile
+    private var transportRepairAwaitingHealthyFrame: Boolean = false
 
     private var pendingRecoveryJob: Job? = null
     private var pendingRecoveryDueAtElapsedMs: Long = Long.MAX_VALUE
@@ -342,6 +355,12 @@ class AgentService : Service() {
                     continue
                 }
 
+                observeSuccessfulTransportRepair()
+
+                if (attemptTransportRepair()) {
+                    continue
+                }
+
                 if (shouldForceRefreshCapture()) {
                     scheduleRecovery(
                         reason = "WATCHDOG",
@@ -374,7 +393,13 @@ class AgentService : Service() {
                     !CaptureService.isServiceAlive -> true
                     snapshot.stateDurationMs < RUNNING_GRACE_MS -> false
                     snapshot.frameAgeMs < 0L -> true
-                    snapshot.frameAgeMs > STALE_RUNNING_FRAME_MS -> true
+                    snapshot.frameAgeMs > STALE_RUNNING_FRAME_MS -> {
+                        snapshot.streamGeneration !=
+                                lastTransportRepairStreamGeneration ||
+                                SystemClock.elapsedRealtime() -
+                                lastTransportRepairAtElapsedMs >=
+                                TRANSPORT_REPAIR_VERIFY_MS
+                    }
                     else -> false
                 }
             }
@@ -397,6 +422,97 @@ class AgentService : Service() {
                 snapshot.frameAgeMs in 0..STALE_RUNNING_FRAME_MS
     }
 
+    private fun attemptTransportRepair(): Boolean {
+        val snapshot = CaptureStateStore.snapshot()
+        if (
+            !CaptureService.isServiceAlive ||
+            CaptureService.isCleanupInProgress ||
+            snapshot.state != CaptureStateStore.STATE_RUNNING ||
+            snapshot.stateDurationMs < RUNNING_GRACE_MS ||
+            snapshot.encodedFrameCount <= 0L ||
+            snapshot.frameAgeMs <= STALE_RUNNING_FRAME_MS
+        ) {
+            return false
+        }
+
+        if (
+            snapshot.streamGeneration ==
+                    lastTransportRepairStreamGeneration &&
+            snapshot.encodedFrameCount <=
+                    lastTransportRepairFrameCount
+        ) {
+            return false
+        }
+
+        if (
+            !CaptureService.requestTransportRepair(
+                context = applicationContext,
+                streamGeneration = snapshot.streamGeneration,
+                reason = "WATCHDOG"
+            )
+        ) {
+            return false
+        }
+
+        lastTransportRepairAtElapsedMs =
+            SystemClock.elapsedRealtime()
+        lastTransportRepairStreamGeneration =
+            snapshot.streamGeneration
+        lastTransportRepairFrameCount =
+            snapshot.encodedFrameCount
+        transportRepairAwaitingHealthyFrame = true
+
+        CaptureRecoveryDiagnostics.record(
+            context = applicationContext,
+            event = "transport_repair",
+            streamGeneration = snapshot.streamGeneration,
+            trigger = "WATCHDOG",
+            detail = "level=2"
+        )
+        return true
+    }
+
+    private fun observeSuccessfulTransportRepair() {
+        if (!transportRepairAwaitingHealthyFrame) {
+            return
+        }
+
+        val snapshot = CaptureStateStore.snapshot()
+        if (
+            snapshot.streamGeneration !=
+                    lastTransportRepairStreamGeneration
+        ) {
+            transportRepairAwaitingHealthyFrame = false
+            return
+        }
+
+        if (
+            !CaptureService.isServiceAlive ||
+            CaptureService.isCleanupInProgress ||
+            snapshot.state != CaptureStateStore.STATE_RUNNING ||
+            snapshot.frameAgeMs !in 0..STALE_RUNNING_FRAME_MS ||
+            snapshot.encodedFrameCount <=
+                    lastTransportRepairFrameCount
+        ) {
+            return
+        }
+
+        transportRepairAwaitingHealthyFrame = false
+        val reset = CaptureRecoveryManager.resetAutomaticBudget()
+        CaptureRecoveryDiagnostics.record(
+            context = applicationContext,
+            event = "transport_repair_recovered",
+            streamGeneration = snapshot.streamGeneration,
+            trigger = "WATCHDOG",
+            firstFrame = true,
+            detail = if (reset) {
+                "level=2_budget_reset"
+            } else {
+                "level=2_budget_already_healthy"
+            }
+        )
+    }
+
     private fun scheduleRecovery(
         reason: String,
         delayMs: Long,
@@ -405,8 +521,37 @@ class AgentService : Service() {
         priority: Int,
         addJitter: Boolean = true
     ) {
+        val explicit = priority >= PRIORITY_EXPLICIT
+        val automaticDecision =
+            if (explicit) {
+                RecoveryAutomaticDecision(
+                    allowed = true,
+                    exhausted = false,
+                    retryAfterMs = 0L
+                )
+            } else {
+                CaptureRecoveryManager.automaticDecision()
+            }
+        if (!explicit && CaptureRecoveryManager.isActive()) {
+            return
+        }
+        if (automaticDecision.exhausted) {
+            if (operationId.isNotBlank()) {
+                AgentOperationStore.fail(
+                    operationId,
+                    "automatic_recovery_budget_exhausted",
+                    retryable = true
+                )
+            }
+            return
+        }
+
         val jitter = if (addJitter) recoveryJitterMs() else 0L
-        val totalDelay = delayMs.coerceAtLeast(0L) + jitter
+        val totalDelay =
+            maxOf(
+                delayMs.coerceAtLeast(0L) + jitter,
+                automaticDecision.retryAfterMs
+            )
         val dueAt = SystemClock.elapsedRealtime() + totalDelay
         val token: Long
 
@@ -465,7 +610,7 @@ class AgentService : Service() {
                         reason = reason,
                         requestedOperationId = operationId,
                         restart = restart,
-                        explicit = priority >= PRIORITY_EXPLICIT
+                        explicit = explicit
                     )
                 }
             }
@@ -568,6 +713,58 @@ class AgentService : Service() {
             )
         }
 
+        val beginResult = CaptureRecoveryManager.begin(
+            operationId = operationId,
+            trigger = reason,
+            explicit = explicit
+        )
+        val recoverySession = beginResult.session
+        if (recoverySession == null) {
+            val message =
+                if (beginResult.automaticDecision.exhausted) {
+                    "automatic_recovery_budget_exhausted"
+                } else {
+                    "capture_recovery_already_active"
+                }
+            AgentOperationStore.fail(operationId, message, retryable = true)
+            return
+        }
+
+        beginResult.supersededSession?.let { superseded ->
+            AgentOperationStore.cancel(
+                superseded.operationId,
+                "capture_recovery_superseded"
+            )
+            CapturePermissionActivity.finishCurrentForRecoverySupersede(
+                superseded.operationId
+            )
+            delay(250L)
+        }
+
+        CaptureRecoveryDiagnostics.record(
+            context = applicationContext,
+            event = "started",
+            operationId = operationId,
+            recoveryGeneration = recoverySession.recoveryGeneration,
+            streamGeneration = snapshot.streamGeneration,
+            trigger = reason,
+            explicit = explicit,
+            detail = if (restart) "level=3_restart" else "level=3_recover"
+        )
+
+        if (AutoCapturePauseStore.isPaused(applicationContext) && !explicit) {
+            CaptureRecoveryManager.cancel(
+                operationId,
+                recoverySession.recoveryGeneration
+            )
+            AgentOperationStore.cancel(
+                operationId,
+                "auto_capture_paused_during_recovery"
+            )
+            scheduleAfterPauseIfFinite("PAUSED_DURING_$reason")
+            return
+        }
+
         /*
          * recovery 작업이 대기하는 동안 StoryWing launch가 새로 시작됐을 수 있습니다.
          * CaptureService 정리나 권한 Activity 실행 직전에 다시 확인합니다.
@@ -581,6 +778,10 @@ class AgentService : Service() {
                 phase = "before_capture_cleanup"
             )
         ) {
+            CaptureRecoveryManager.cancel(
+                operationId,
+                recoverySession.recoveryGeneration
+            )
             return
         }
 
@@ -599,10 +800,10 @@ class AgentService : Service() {
             if (!stopped) {
                 val message = "capture_cleanup_timeout"
                 CaptureStateStore.setError(message)
-                AgentOperationStore.fail(
-                    operationId,
-                    message,
-                    retryable = true
+                failRecovery(
+                    session = recoverySession,
+                    message = message,
+                    detail = "cleanup"
                 )
                 updateNotification("송출 정리 시간 초과", highPriority = true)
                 return
@@ -617,7 +818,25 @@ class AgentService : Service() {
                 "device_idle_after_cleanup"
             }
             CaptureStateStore.setError(message)
-            AgentOperationStore.fail(operationId, message, retryable = true)
+            failRecovery(
+                session = recoverySession,
+                message = message,
+                detail = "power"
+            )
+            return
+        }
+
+        if (AutoCapturePauseStore.isPaused(applicationContext) && !explicit) {
+            CaptureRecoveryManager.cancel(
+                operationId,
+                recoverySession.recoveryGeneration
+            )
+            AgentOperationStore.cancel(
+                operationId,
+                "auto_capture_paused_after_cleanup"
+            )
+            CaptureStateStore.markStopped()
+            scheduleAfterPauseIfFinite("PAUSED_AFTER_CLEANUP_$reason")
             return
         }
 
@@ -630,6 +849,10 @@ class AgentService : Service() {
                 phase = "before_permission_activity"
             )
         ) {
+            CaptureRecoveryManager.cancel(
+                operationId,
+                recoverySession.recoveryGeneration
+            )
             return
         }
 
@@ -642,18 +865,74 @@ class AgentService : Service() {
 
         val opened = openCapturePermissionActivity(
             reason = reason,
-            operationId = operationId
+            operationId = operationId,
+            recoveryGeneration = recoverySession.recoveryGeneration,
+            explicit = explicit
         )
 
         if (!opened) {
             val message = "capture_permission_activity_start_failed"
             CaptureStateStore.setError(message)
-            AgentOperationStore.fail(operationId, message, retryable = true)
+            failRecovery(
+                session = recoverySession,
+                message = message,
+                detail = "permission_activity"
+            )
             updateNotification("화면공유 권한 화면 실행 실패", highPriority = true)
             return
         }
 
-        verifyCaptureActivityLaunch(operationId)
+        CaptureRecoveryDiagnostics.record(
+            context = applicationContext,
+            event = "permission_dispatched",
+            operationId = operationId,
+            recoveryGeneration = recoverySession.recoveryGeneration,
+            streamGeneration = CaptureStateStore.streamGeneration,
+            trigger = reason,
+            explicit = explicit
+        )
+
+        verifyCaptureActivityLaunch(recoverySession)
+    }
+
+    private fun failRecovery(
+        session: RecoverySession,
+        message: String,
+        detail: String
+    ) {
+        if (
+            !CaptureRecoveryManager.isCurrent(
+                session.operationId,
+                session.recoveryGeneration
+            )
+        ) {
+            return
+        }
+
+        AgentOperationStore.fail(
+            session.operationId,
+            message,
+            retryable = true
+        )
+        val failure = CaptureRecoveryManager.fail(
+            session.operationId,
+            session.recoveryGeneration
+        )
+        CaptureRecoveryDiagnostics.record(
+            context = applicationContext,
+            event = "failed",
+            operationId = session.operationId,
+            recoveryGeneration = session.recoveryGeneration,
+            trigger = session.trigger,
+            explicit = session.explicit,
+            failure = message,
+            retryAfterMs = failure?.retryAfterMs ?: 0L,
+            elapsedMs = (
+                    SystemClock.elapsedRealtime() -
+                            session.startedAtElapsedMs
+                    ).coerceAtLeast(0L),
+            detail = detail
+        )
     }
 
     /**
@@ -709,10 +988,11 @@ class AgentService : Service() {
         return true
     }
 
-    private fun verifyCaptureActivityLaunch(operationId: String) {
+    private fun verifyCaptureActivityLaunch(session: RecoverySession) {
         scope.launch {
             delay(ACTIVITY_LAUNCH_VERIFY_MS)
 
+            val operationId = session.operationId
             val state = AgentOperationStore.stateOf(operationId)
             val capture = CaptureStateStore.snapshot()
 
@@ -724,13 +1004,20 @@ class AgentService : Service() {
                         capture.state == CaptureStateStore.STATE_STARTING ||
                         capture.state == CaptureStateStore.STATE_RUNNING
 
-            if (!activityFlowStarted && AgentOperationStore.isPending(operationId)) {
+            if (
+                !activityFlowStarted &&
+                AgentOperationStore.isPending(operationId) &&
+                CaptureRecoveryManager.isCurrent(
+                    operationId,
+                    session.recoveryGeneration
+                )
+            ) {
                 val message = "background_activity_start_blocked"
                 CaptureStateStore.setError(message)
-                AgentOperationStore.fail(
-                    operationId,
-                    message,
-                    retryable = true
+                failRecovery(
+                    session = session,
+                    message = message,
+                    detail = "activity_launch_verify"
                 )
                 updateNotification(
                     "권한 화면이 차단되었습니다. Agent를 한 번 열어 주십시오.",
@@ -742,7 +1029,9 @@ class AgentService : Service() {
 
     private fun openCapturePermissionActivity(
         reason: String,
-        operationId: String
+        operationId: String,
+        recoveryGeneration: Long,
+        explicit: Boolean
     ): Boolean {
         if (AppLaunchGuard.isActive()) {
             Log.w(
@@ -757,7 +1046,9 @@ class AgentService : Service() {
         val intent = CapturePermissionActivity.createIntent(
             context = this,
             reason = reason,
-            operationId = operationId
+            operationId = operationId,
+            recoveryGeneration = recoveryGeneration,
+            explicit = explicit
         )
 
         return try {

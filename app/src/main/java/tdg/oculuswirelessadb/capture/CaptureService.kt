@@ -36,6 +36,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import tdg.oculuswirelessadb.agent.AgentOperationStore
 import tdg.oculuswirelessadb.agent.AgentStatus
+import tdg.oculuswirelessadb.agent.CaptureRecoveryDiagnostics
+import tdg.oculuswirelessadb.agent.CaptureRecoveryManager
 import tdg.oculuswirelessadb.rtsp.RtspH264TcpServer
 import java.util.concurrent.Executors
 import kotlin.math.max
@@ -45,10 +47,14 @@ class CaptureService : Service() {
     companion object {
         const val ACTION_START = "tdg.oculuswirelessadb.capture.START"
         const val ACTION_STOP = "tdg.oculuswirelessadb.capture.STOP"
+        const val ACTION_REPAIR_TRANSPORT =
+            "tdg.oculuswirelessadb.capture.REPAIR_TRANSPORT"
         const val EXTRA_RESULT_CODE = "RESULT_CODE"
         const val EXTRA_DATA = "DATA"
         const val EXTRA_OPERATION_ID = "OPERATION_ID"
         const val EXTRA_START_REASON = "START_REASON"
+        const val EXTRA_RECOVERY_GENERATION = "RECOVERY_GENERATION"
+        const val EXTRA_STREAM_GENERATION = "STREAM_GENERATION"
 
         private const val TAG = "MQ-Capture"
 
@@ -90,7 +96,8 @@ class CaptureService : Service() {
             resultCode: Int,
             data: Intent,
             operationId: String = "",
-            reason: String = ""
+            reason: String = "",
+            recoveryGeneration: Long = 0L
         ) {
             val intent = Intent(context, CaptureService::class.java).apply {
                 action = ACTION_START
@@ -98,9 +105,34 @@ class CaptureService : Service() {
                 putExtra(EXTRA_DATA, data)
                 putExtra(EXTRA_OPERATION_ID, operationId)
                 putExtra(EXTRA_START_REASON, reason)
+                putExtra(EXTRA_RECOVERY_GENERATION, recoveryGeneration)
             }
 
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun requestTransportRepair(
+            context: Context,
+            streamGeneration: Int,
+            reason: String
+        ): Boolean {
+            if (!isServiceAlive || isCleanupInProgress) {
+                return false
+            }
+
+            val intent = Intent(context, CaptureService::class.java).apply {
+                action = ACTION_REPAIR_TRANSPORT
+                putExtra(EXTRA_STREAM_GENERATION, streamGeneration)
+                putExtra(EXTRA_START_REASON, reason)
+            }
+
+            return try {
+                context.startService(intent)
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "transport repair dispatch failed", e)
+                false
+            }
         }
 
         fun stop(context: Context) {
@@ -134,6 +166,22 @@ class CaptureService : Service() {
         val height: Int,
         val fps: Int,
         val bitrate: Int
+    )
+
+    private data class CaptureSessionIdentity(
+        val lifecycleGeneration: Long,
+        val streamGeneration: Int,
+        val operationId: String,
+        val recoveryGeneration: Long,
+        val startReason: String
+    )
+
+    private data class FirstFrameCompletion(
+        val operationId: String,
+        val recoveryGeneration: Long,
+        val startReason: String,
+        val explicit: Boolean,
+        val elapsedMs: Long
     )
 
     @Volatile
@@ -183,6 +231,17 @@ class CaptureService : Service() {
     @Volatile
     private var activeStartReason: String = ""
 
+    @Volatile
+    private var activeRecoveryGeneration: Long = 0L
+
+    @Volatile
+    private var activeStreamGeneration: Int = 0
+
+    private val sessionIdentityLock = Any()
+
+    @Volatile
+    private var activeSessionIdentity: CaptureSessionIdentity? = null
+
     private var pendingStartRunnable: Runnable? = null
 
     private val rtspClientLock = Any()
@@ -202,6 +261,34 @@ class CaptureService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_REPAIR_TRANSPORT) {
+            val expectedStreamGeneration =
+                intent.getIntExtra(EXTRA_STREAM_GENERATION, 0)
+            val repairReason =
+                intent.getStringExtra(EXTRA_START_REASON).orEmpty()
+            val current = CaptureStateStore.snapshot()
+
+            if (
+                isStopping ||
+                isCleanupInProgress ||
+                encoder == null ||
+                current.state != CaptureStateStore.STATE_RUNNING ||
+                current.streamGeneration != expectedStreamGeneration
+            ) {
+                Log.i(
+                    TAG,
+                    "Transport repair ignored. reason=$repairReason " +
+                            "expectedGeneration=$expectedStreamGeneration " +
+                            "currentGeneration=${current.streamGeneration} " +
+                            "state=${current.state}"
+                )
+                return START_NOT_STICKY
+            }
+
+            requestKeyFrame("transport_repair_$repairReason")
+            return START_NOT_STICKY
+        }
+
         if (intent == null || intent.action == ACTION_STOP) {
             cancelPendingStart()
 
@@ -218,6 +305,8 @@ class CaptureService : Service() {
         if (intent.action == ACTION_START) {
             val operationId = intent.getStringExtra(EXTRA_OPERATION_ID).orEmpty()
             val startReason = intent.getStringExtra(EXTRA_START_REASON).orEmpty()
+            val recoveryGeneration =
+                intent.getLongExtra(EXTRA_RECOVERY_GENERATION, 0L)
             val state = CaptureStateStore.state
 
             if (
@@ -234,16 +323,27 @@ class CaptureService : Service() {
                             "state=$state, startScheduled=$startScheduled"
                 )
 
-                if (operationId.isNotBlank()) {
+                if (
+                    operationId.isNotBlank() &&
+                    operationId != activeOperationId
+                ) {
                     if (state == CaptureStateStore.STATE_RUNNING) {
-                        AgentOperationStore.complete(
+                        AgentOperationStore.fail(
                             operationId,
-                            "capture_already_running"
+                            "capture_session_already_active",
+                            retryable = true
                         )
                     } else {
-                        AgentOperationStore.markStarting(
+                        AgentOperationStore.fail(
                             operationId,
-                            "capture_already_starting"
+                            "capture_start_already_in_progress",
+                            retryable = true
+                        )
+                    }
+                    if (recoveryGeneration > 0L) {
+                        CaptureRecoveryManager.fail(
+                            operationId,
+                            recoveryGeneration
                         )
                     }
                 }
@@ -253,8 +353,6 @@ class CaptureService : Service() {
 
             val startGeneration = bumpLifecycleGeneration()
 
-            activeOperationId = operationId
-            activeStartReason = startReason
             isServiceAlive = true
             isCleanupInProgress = false
             isStopping = false
@@ -262,7 +360,25 @@ class CaptureService : Service() {
 
             startAsForeground("화면 송출 준비 중...")
 
-            CaptureStateStore.startNewSession(operationId)
+            val sessionIdentity =
+                synchronized(sessionIdentityLock) {
+                    val streamGeneration =
+                        CaptureStateStore.startNewSession(operationId)
+                    val identity = CaptureSessionIdentity(
+                        lifecycleGeneration = startGeneration,
+                        streamGeneration = streamGeneration,
+                        operationId = operationId,
+                        recoveryGeneration = recoveryGeneration,
+                        startReason = startReason
+                    )
+
+                    activeOperationId = operationId
+                    activeStartReason = startReason
+                    activeRecoveryGeneration = recoveryGeneration
+                    activeStreamGeneration = streamGeneration
+                    activeSessionIdentity = identity
+                    identity
+                }
             if (operationId.isNotBlank()) {
                 AgentOperationStore.markStarting(
                     operationId,
@@ -283,7 +399,7 @@ class CaptureService : Service() {
                 scheduleStartCapture(
                     resultCode = resultCode,
                     data = data,
-                    generation = startGeneration
+                    sessionIdentity = sessionIdentity
                 )
             } else {
                 val message = "invalid_media_projection_result"
@@ -296,6 +412,36 @@ class CaptureService : Service() {
                         retryable = true
                     )
                 }
+                if (recoveryGeneration > 0L) {
+                    val recoveryEnd = CaptureRecoveryManager.fail(
+                        operationId,
+                        recoveryGeneration
+                    )
+                    CaptureRecoveryDiagnostics.record(
+                        context = this@CaptureService,
+                        event = "failed",
+                        operationId = operationId,
+                        recoveryGeneration = recoveryGeneration,
+                        trigger = startReason,
+                        failure = message,
+                        retryAfterMs = recoveryEnd?.retryAfterMs ?: 0L,
+                        elapsedMs = recoveryEnd
+                            ?.session
+                            ?.let {
+                                (
+                                        SystemClock.elapsedRealtime() -
+                                                it.startedAtElapsedMs
+                                        ).coerceAtLeast(0L)
+                            } ?: 0L
+                    )
+                }
+                activeRecoveryGeneration = 0L
+                activeStreamGeneration = 0
+                synchronized(sessionIdentityLock) {
+                    if (activeSessionIdentity === sessionIdentity) {
+                        activeSessionIdentity = null
+                    }
+                }
                 stopForegroundCompat()
                 stopSelf()
             }
@@ -304,16 +450,16 @@ class CaptureService : Service() {
         return START_NOT_STICKY
     }
 
-    @Synchronized
-    private fun bumpLifecycleGeneration(): Long {
-        lifecycleGeneration += 1L
-        return lifecycleGeneration
-    }
+    private fun bumpLifecycleGeneration(): Long =
+        synchronized(sessionIdentityLock) {
+            lifecycleGeneration += 1L
+            lifecycleGeneration
+        }
 
     private fun scheduleStartCapture(
         resultCode: Int,
         data: Intent,
-        generation: Long
+        sessionIdentity: CaptureSessionIdentity
     ) {
         cancelPendingStart()
 
@@ -321,11 +467,17 @@ class CaptureService : Service() {
             startScheduled = false
 
             serviceScope.launch(captureDispatcher) {
-                if (generation != lifecycleGeneration) {
+                if (
+                    sessionIdentity.lifecycleGeneration !=
+                            lifecycleGeneration ||
+                    activeSessionIdentity != sessionIdentity
+                ) {
                     Log.i(
                         TAG,
                         "startCapture skipped: stale generation. " +
-                                "generation=$generation current=$lifecycleGeneration"
+                                "generation=" +
+                                sessionIdentity.lifecycleGeneration +
+                                " current=$lifecycleGeneration"
                     )
                     return@launch
                 }
@@ -333,7 +485,7 @@ class CaptureService : Service() {
                 startCaptureInternal(
                     resultCode = resultCode,
                     data = data,
-                    generation = generation
+                    sessionIdentity = sessionIdentity
                 )
             }
         }
@@ -362,25 +514,30 @@ class CaptureService : Service() {
     private fun startCaptureInternal(
         resultCode: Int,
         data: Intent,
-        generation: Long
+        sessionIdentity: CaptureSessionIdentity
     ) {
         try {
             Log.i(
                 TAG,
-                "startCapture begin. generation=$generation reason=$activeStartReason operationId=$activeOperationId"
+                "startCapture begin. " +
+                        "generation=" +
+                        sessionIdentity.lifecycleGeneration +
+                        " reason=${sessionIdentity.startReason} " +
+                        "operationId=${sessionIdentity.operationId}"
             )
 
             isCleanupInProgress = true
             cleanupCaptureResources(stopProjection = true)
             isCleanupInProgress = false
 
-            if (generation != lifecycleGeneration) {
+            if (!isCurrentSession(sessionIdentity)) {
                 Log.i(
                     TAG,
                     "startCapture aborted after cleanup: stale generation. " +
-                            "generation=$generation current=$lifecycleGeneration"
+                            "generation=" +
+                            sessionIdentity.lifecycleGeneration +
+                            " current=$lifecycleGeneration"
                 )
-                finishAbortedStart("STALE_GENERATION_AFTER_CLEANUP")
                 return
             }
 
@@ -394,7 +551,8 @@ class CaptureService : Service() {
 
             projection = mediaProjection
 
-            val callbackGeneration = generation
+            val callbackGeneration =
+                sessionIdentity.lifecycleGeneration
             val callback = object : MediaProjection.Callback() {
                 override fun onStop() {
                     if (callbackGeneration != lifecycleGeneration) {
@@ -518,33 +676,53 @@ class CaptureService : Service() {
             virtualDisplay = display
 
             val ip = AgentStatus.currentIpv4(this) ?: "0.0.0.0"
-            val streamGeneration = CaptureStateStore.streamGeneration
+            if (
+                !isCurrentSession(sessionIdentity)
+            ) {
+                throw IllegalStateException(
+                    "STALE_STREAM_GENERATION_DURING_START"
+                )
+            }
 
             // 중요:
             // 매 캡처 세션마다 RTSP URL을 바꿉니다.
             // WPF가 같은 URL의 오래된 검은 화면 세션을 계속 물고 있는 문제를 줄이기 위한 처리입니다.
-            CaptureStateStore.rtspUrl = "rtsp://$ip:$RTSP_PORT/live/$streamGeneration"
+            CaptureStateStore.rtspUrl =
+                "rtsp://$ip:$RTSP_PORT/live/" +
+                        sessionIdentity.streamGeneration
 
             Log.i(
                 TAG,
                 "Capture started. " +
                         "encoder=${config.width}x${config.height}, " +
                         "fps=${config.fps}, bitrate=${config.bitrate}, " +
-                        "rtsp=${CaptureStateStore.rtspUrl}, generation=$generation, " +
-                        "streamGeneration=$streamGeneration"
+                        "rtsp=${CaptureStateStore.rtspUrl}, " +
+                        "generation=${sessionIdentity.lifecycleGeneration}, " +
+                        "streamGeneration=${sessionIdentity.streamGeneration}"
             )
 
             updateNotification("프레임 대기 중: ${CaptureStateStore.rtspUrl}")
 
             serviceScope.launch {
-                drainEncoder(generation)
+                drainEncoder(sessionIdentity)
             }
         } catch (e: Exception) {
+            if (!isCurrentSession(sessionIdentity)) {
+                Log.i(
+                    TAG,
+                    "startCapture failure ignored for stale session. " +
+                            "operationId=${sessionIdentity.operationId} " +
+                            "streamGeneration=" +
+                            sessionIdentity.streamGeneration
+                )
+                return
+            }
+
             Log.e(TAG, "startCapture failed", e)
 
             isCleanupInProgress = false
 
-            val operationId = activeOperationId
+            val operationId = sessionIdentity.operationId
             if (operationId.isNotBlank()) {
                 AgentOperationStore.fail(
                     operationId,
@@ -703,14 +881,16 @@ class CaptureService : Service() {
         keyFrameRequestJob = null
     }
 
-    private fun drainEncoder(generation: Long) {
+    private fun drainEncoder(
+        sessionIdentity: CaptureSessionIdentity
+    ) {
         val bufferInfo = MediaCodec.BufferInfo()
 
         try {
             while (
                 serviceScope.isActive &&
                 !isStopping &&
-                generation == lifecycleGeneration
+                isCurrentSession(sessionIdentity)
             ) {
                 val currentEncoder = encoder ?: break
 
@@ -723,6 +903,25 @@ class CaptureService : Service() {
 
                 when {
                     index >= 0 -> {
+                        if (
+                            !isCurrentSession(sessionIdentity)
+                        ) {
+                            Log.i(
+                                TAG,
+                                "Encoder frame ignored: stale session. " +
+                                        "generation=" +
+                                        sessionIdentity.lifecycleGeneration +
+                                        " " +
+                                        "streamGeneration=" +
+                                        sessionIdentity.streamGeneration
+                            )
+                            try {
+                                currentEncoder.releaseOutputBuffer(index, false)
+                            } catch (_: Exception) {
+                            }
+                            break
+                        }
+
                         val outputBuffer = currentEncoder.getOutputBuffer(index)
 
                         if (outputBuffer != null && bufferInfo.size > 0) {
@@ -751,24 +950,48 @@ class CaptureService : Service() {
                                     inPps = null
                                 )
 
-                                val frameNumber = CaptureStateStore.updateFrameStatus()
+                                val frameNumber =
+                                    CaptureStateStore.updateFrameStatus(
+                                        sessionIdentity.streamGeneration
+                                    )
 
                                 if (frameNumber == 1L) {
                                     Log.i(TAG, "First encoded frame received")
                                     updateNotification("송출 중: ${CaptureStateStore.rtspUrl}")
 
-                                    val operationId = activeOperationId
-                                    if (operationId.isNotBlank()) {
-                                        AgentOperationStore.complete(
-                                            operationId,
-                                            "first_encoded_frame",
-                                            org.json.JSONObject()
-                                                .put("streamGeneration", CaptureStateStore.streamGeneration)
-                                                .put("rtspUrl", CaptureStateStore.rtspUrl)
+                                    val completion =
+                                        completeFirstFrame(sessionIdentity)
+                                    if (completion == null) {
+                                        Log.i(
+                                            TAG,
+                                            "First frame completion ignored: " +
+                                                    "stale capture session. " +
+                                                    "operationId=" +
+                                                    sessionIdentity
+                                                        .operationId +
+                                                    " recoveryGeneration=" +
+                                                    sessionIdentity
+                                                        .recoveryGeneration +
+                                                    " streamGeneration=" +
+                                                    sessionIdentity
+                                                        .streamGeneration
                                         )
-                                        CaptureStateStore.completeOperation(operationId)
-                                        activeOperationId = ""
+                                        break
                                     }
+
+                                    CaptureRecoveryDiagnostics.record(
+                                        context = this,
+                                        event = "completed",
+                                        operationId = completion.operationId,
+                                        recoveryGeneration =
+                                            completion.recoveryGeneration,
+                                        streamGeneration =
+                                            sessionIdentity.streamGeneration,
+                                        trigger = completion.startReason,
+                                        explicit = completion.explicit,
+                                        firstFrame = true,
+                                        elapsedMs = completion.elapsedMs
+                                    )
 
                                     mainHandler.postDelayed({
                                         requestKeyFrame("first_frame_after_encoder_output")
@@ -814,7 +1037,7 @@ class CaptureService : Service() {
         } catch (e: Exception) {
             Log.e(TAG, "drainEncoder error", e)
 
-            if (generation == lifecycleGeneration) {
+            if (isCurrentSession(sessionIdentity)) {
                 stopCaptureAsync(
                     finalState = CaptureStateStore.STATE_ERROR,
                     stopProjection = true,
@@ -828,7 +1051,7 @@ class CaptureService : Service() {
         } finally {
             if (
                 !isStopping &&
-                generation == lifecycleGeneration
+                isCurrentSession(sessionIdentity)
             ) {
                 stopCaptureAsync(
                     finalState = CaptureStateStore.STATE_IDLE,
@@ -838,6 +1061,76 @@ class CaptureService : Service() {
                 )
             }
         }
+    }
+
+    private fun isCurrentSession(
+        identity: CaptureSessionIdentity
+    ): Boolean = synchronized(sessionIdentityLock) {
+        activeSessionIdentity == identity &&
+                lifecycleGeneration == identity.lifecycleGeneration &&
+                CaptureStateStore.streamGeneration ==
+                identity.streamGeneration
+    }
+
+    private fun completeFirstFrame(
+        identity: CaptureSessionIdentity
+    ): FirstFrameCompletion? = synchronized(sessionIdentityLock) {
+        if (
+            activeSessionIdentity != identity ||
+            lifecycleGeneration != identity.lifecycleGeneration ||
+            CaptureStateStore.streamGeneration != identity.streamGeneration
+        ) {
+            return@synchronized null
+        }
+
+        val recoveryCompletion = CaptureRecoveryManager.completeFirstFrame(
+            identity.operationId,
+            identity.recoveryGeneration
+        )
+        if (
+            identity.recoveryGeneration > 0L &&
+            recoveryCompletion == null
+        ) {
+            return@synchronized null
+        }
+
+        if (identity.operationId.isNotBlank()) {
+            AgentOperationStore.complete(
+                identity.operationId,
+                "first_encoded_frame",
+                org.json.JSONObject()
+                    .put("streamGeneration", identity.streamGeneration)
+                    .put("rtspUrl", CaptureStateStore.rtspUrl)
+                    .put(
+                        "recoveryGeneration",
+                        identity.recoveryGeneration
+                    )
+                    .put("firstFrame", true)
+            )
+            CaptureStateStore.completeOperation(identity.operationId)
+        }
+
+        if (activeOperationId == identity.operationId) {
+            activeOperationId = ""
+        }
+        if (activeRecoveryGeneration == identity.recoveryGeneration) {
+            activeRecoveryGeneration = 0L
+        }
+
+        FirstFrameCompletion(
+            operationId = identity.operationId,
+            recoveryGeneration = identity.recoveryGeneration,
+            startReason = identity.startReason,
+            explicit = recoveryCompletion?.session?.explicit ?: false,
+            elapsedMs = recoveryCompletion
+                ?.session
+                ?.let {
+                    (
+                            SystemClock.elapsedRealtime() -
+                                    it.startedAtElapsedMs
+                            ).coerceAtLeast(0L)
+                } ?: 0L
+        )
     }
 
     private fun requestKeyFrame(reason: String = "manual") {
@@ -983,19 +1276,62 @@ class CaptureService : Service() {
                 }
 
                 val operationId = activeOperationId
+                val recoveryGeneration = activeRecoveryGeneration
+                val failureMessage =
+                    errorMessage.ifBlank {
+                        reason.ifBlank { "capture_stopped" }
+                    }
                 if (
                     operationId.isNotBlank() &&
                     AgentOperationStore.isPending(operationId)
                 ) {
                     AgentOperationStore.fail(
                         operationId,
-                        errorMessage.ifBlank { reason.ifBlank { "capture_stopped" } },
+                        failureMessage,
                         retryable = finalState != CaptureStateStore.STATE_STOPPED
                     )
                 }
 
+                if (recoveryGeneration > 0L) {
+                    val cancelled =
+                        finalState == CaptureStateStore.STATE_STOPPED
+                    val recoveryEnd = if (cancelled) {
+                        CaptureRecoveryManager.cancel(
+                            operationId,
+                            recoveryGeneration
+                        )
+                    } else {
+                        CaptureRecoveryManager.fail(
+                            operationId,
+                            recoveryGeneration
+                        )
+                    }
+
+                    if (recoveryEnd != null) {
+                        CaptureRecoveryDiagnostics.record(
+                            context = this@CaptureService,
+                            event = if (cancelled) "cancelled" else "failed",
+                            operationId = operationId,
+                            recoveryGeneration = recoveryGeneration,
+                            trigger = activeStartReason,
+                            failure = failureMessage,
+                            retryAfterMs = recoveryEnd.retryAfterMs,
+                            elapsedMs = (
+                                    SystemClock.elapsedRealtime() -
+                                            recoveryEnd.session
+                                                .startedAtElapsedMs
+                                    ).coerceAtLeast(0L)
+                        )
+                    }
+                }
+
                 activeOperationId = ""
                 activeStartReason = ""
+                activeRecoveryGeneration = 0L
+                activeStreamGeneration = 0
+                synchronized(sessionIdentityLock) {
+                    activeSessionIdentity = null
+                }
                 isServiceAlive = false
                 isStopping = false
 
@@ -1005,32 +1341,6 @@ class CaptureService : Service() {
                     stopSelf()
                 }
             }
-        }
-    }
-
-    private fun finishAbortedStart(reason: String) {
-        val operationId = activeOperationId
-        if (operationId.isNotBlank() && AgentOperationStore.isPending(operationId)) {
-            AgentOperationStore.fail(
-                operationId,
-                reason,
-                retryable = true
-            )
-        }
-
-        activeOperationId = ""
-        activeStartReason = ""
-        isCleanupInProgress = false
-        isServiceAlive = false
-        isStopping = false
-        CaptureStateStore.clearToIdle()
-
-        mainHandler.post {
-            if (stopSelfWhenCleanupDone) {
-                stopSelfWhenCleanupDone = false
-            }
-            stopForegroundCompat()
-            stopSelf()
         }
     }
 
@@ -1175,6 +1485,7 @@ class CaptureService : Service() {
         }
 
         val operationId = activeOperationId
+        val recoveryGeneration = activeRecoveryGeneration
         if (operationId.isNotBlank() && AgentOperationStore.isPending(operationId)) {
             AgentOperationStore.fail(
                 operationId,
@@ -1182,8 +1493,36 @@ class CaptureService : Service() {
                 retryable = true
             )
         }
+        if (recoveryGeneration > 0L) {
+            val recoveryEnd =
+                CaptureRecoveryManager.fail(
+                    operationId,
+                    recoveryGeneration
+                )
+            if (recoveryEnd != null) {
+                CaptureRecoveryDiagnostics.record(
+                    context = this,
+                    event = "failed",
+                    operationId = operationId,
+                    recoveryGeneration = recoveryGeneration,
+                    trigger = activeStartReason,
+                    failure = "capture_service_destroyed",
+                    retryAfterMs = recoveryEnd.retryAfterMs,
+                    elapsedMs = (
+                            SystemClock.elapsedRealtime() -
+                                    recoveryEnd.session
+                                        .startedAtElapsedMs
+                            ).coerceAtLeast(0L)
+                )
+            }
+        }
         activeOperationId = ""
         activeStartReason = ""
+        activeRecoveryGeneration = 0L
+        activeStreamGeneration = 0
+        synchronized(sessionIdentityLock) {
+            activeSessionIdentity = null
+        }
 
         serviceScope.cancel()
 

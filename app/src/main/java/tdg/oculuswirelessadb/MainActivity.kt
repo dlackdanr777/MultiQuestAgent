@@ -375,6 +375,7 @@ class MainActivity : AppCompatActivity() {
 
     private var isWaitingForPermission = false
     private var isPermissionLaunchScheduled = false
+    private var pendingCapturePermissionRunnable: Runnable? = null
     private var isUiHideInProgress = false
     private var notificationPermissionRequestInFlight = false
 
@@ -719,8 +720,9 @@ class MainActivity : AppCompatActivity() {
         isPermissionLaunchScheduled = true
         lastRequestAtElapsedMs = SystemClock.elapsedRealtime()
 
-        handler.postDelayed({
+        val runnable = Runnable {
             isPermissionLaunchScheduled = false
+            pendingCapturePermissionRunnable = null
 
             if (AppLaunchGuard.isActive()) {
                 Log.d(
@@ -728,25 +730,45 @@ class MainActivity : AppCompatActivity() {
                     "Scheduled capture permission cancelled by launch guard. " +
                             "reason=$reason package=${AppLaunchGuard.packageName()}"
                 )
-                return@postDelayed
+                return@Runnable
             }
 
             if (!isUiHideInProgress) {
                 requestScreenCapturePermissionInternal(reason)
             }
-        }, delayMs.coerceAtLeast(0L))
+        }
+        pendingCapturePermissionRunnable = runnable
+        handler.postDelayed(runnable, delayMs.coerceAtLeast(0L))
 
         return true
     }
 
     private fun requestScreenCapturePermission() {
         AutoCapturePauseStore.resume(this)
-        activeOperationId = ""
-
-        scheduleCapturePermissionRequest(
-            delayMs = 0L,
-            reason = "manual_button"
+        cancelPendingCapturePermissionRequest(
+            "manual_start_supersedes_main_activity_request"
         )
+
+        AgentService.requestCaptureStart(
+            context = this,
+            reason = "MANUAL_START_UI"
+        )
+    }
+
+    private fun cancelPendingCapturePermissionRequest(reason: String) {
+        pendingCapturePermissionRunnable?.let(handler::removeCallbacks)
+        pendingCapturePermissionRunnable = null
+        isPermissionLaunchScheduled = false
+        isWaitingForPermission = false
+        handler.removeCallbacks(permissionTimeoutRunnable)
+
+        if (
+            activeOperationId.isNotBlank() &&
+            AgentOperationStore.isPending(activeOperationId)
+        ) {
+            AgentOperationStore.cancel(activeOperationId, reason)
+        }
+        activeOperationId = ""
     }
 
     private fun requestScreenCapturePermissionInternal(reason: String) {
@@ -852,13 +874,20 @@ class MainActivity : AppCompatActivity() {
         isPermissionLaunchScheduled = false
 
         if (resultCode == RESULT_OK && data != null) {
-            if (activeOperationId.isBlank() ||
-                !AgentOperationStore.isPending(activeOperationId)
-            ) {
-                activeOperationId = AgentOperationStore.begin(
-                    type = AgentOperationStore.TYPE_CAPTURE_START,
-                    reason = "late_permission_result_main_activity"
+            if (activeOperationId.isBlank()) {
+                CaptureStateStore.setError(
+                    "media_projection_result_without_operation"
                 )
+                return
+            }
+
+            if (!AgentOperationStore.isPending(activeOperationId)) {
+                Log.i(
+                    TAG,
+                    "Late MediaProjection result ignored. " +
+                            "operationId=$activeOperationId"
+                )
+                return
             }
 
             CaptureStateStore.activeOperationId = activeOperationId
@@ -1026,47 +1055,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun forceRestartStreaming() {
         AutoCapturePauseStore.resume(this)
-        isWaitingForPermission = false
-        isPermissionLaunchScheduled = false
-        activeOperationId = ""
+        cancelPendingCapturePermissionRequest(
+            "manual_restart_supersedes_main_activity_request"
+        )
         lastRequestAtElapsedMs = 0L
 
-        CaptureService.stop(this)
-        waitForCaptureStopThenRestart(
-            startedAtElapsedMs = SystemClock.elapsedRealtime()
-        )
-    }
-
-    private fun waitForCaptureStopThenRestart(
-        startedAtElapsedMs: Long
-    ) {
-        if (isFinishing || isDestroyed || isUiHideInProgress) return
-
-        val fullyStopped =
-            !CaptureService.isServiceAlive &&
-                    !CaptureService.isCleanupInProgress
-
-        if (fullyStopped) {
-            CaptureStateStore.clearToIdle()
-            scheduleCapturePermissionRequest(
-                delayMs = 250L,
-                reason = "manual_force_restart"
-            )
-            return
-        }
-
-        val elapsed =
-            SystemClock.elapsedRealtime() - startedAtElapsedMs
-
-        if (elapsed >= 8_000L) {
-            CaptureStateStore.setError("capture_cleanup_timeout")
-            Log.w(TAG, "수동 송출 재시작 실패: capture_cleanup_timeout")
-            return
-        }
-
-        handler.postDelayed(
-            { waitForCaptureStopThenRestart(startedAtElapsedMs) },
-            100L
+        AgentService.requestCaptureRestart(
+            context = this,
+            reason = "MANUAL_FORCE_RESTART"
         )
     }
 
@@ -1075,6 +1071,7 @@ class MainActivity : AppCompatActivity() {
             context = this,
             reason = "MANUAL_STOP"
         )
+        CapturePermissionActivity.finishCurrentForUiDisable()
         CaptureService.stop(this)
         CaptureStateStore.markStopped()
     }

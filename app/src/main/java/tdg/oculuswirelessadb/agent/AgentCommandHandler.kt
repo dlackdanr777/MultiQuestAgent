@@ -46,7 +46,6 @@ object AgentCommandHandler {
     private const val MAX_RETRY_COUNT = 9
     private const val MAX_RETRY_INTERVAL_MS = 2_000
     private const val MAX_HOME_DELAY_MS = 3_000
-    private const val ACTIVE_CAPTURE_TRANSITION_TIMEOUT_MS = 35_000L
     private const val APP_LAUNCH_VERIFY_TIMEOUT_MS = 35_000L
     private const val WAKE_VERIFY_DELAY_MS = 1_000L
     private const val TRANSIENT_SCREEN_WAKE_MS = 3_000L
@@ -2117,35 +2116,6 @@ object AgentCommandHandler {
                 JSONObject()
                     .put("alreadyRunning", true)
                     .put("streamGeneration", snapshot.streamGeneration)
-            )
-        }
-
-        if (
-            (snapshot.state == CaptureStateStore.STATE_WAITING_PERMISSION ||
-                    snapshot.state == CaptureStateStore.STATE_STARTING) &&
-            snapshot.stateDurationMs < ACTIVE_CAPTURE_TRANSITION_TIMEOUT_MS
-        ) {
-            val activeOperationId = snapshot.activeOperationId.ifBlank {
-                AgentOperationStore.latestPendingCaptureOperationId()
-            }
-
-            if (activeOperationId.isBlank()) {
-                return retryableError(
-                    code = "capture_transition_without_operation",
-                    message = "Capture is already transitioning but has no operationId",
-                    retryAfterMs = 2_000
-                )
-            }
-
-            return AgentCommandResult(
-                202,
-                JSONObject()
-                    .put("ok", true)
-                    .put("accepted", true)
-                    .put("completed", false)
-                    .put("alreadyInProgress", true)
-                    .put("operationId", activeOperationId)
-                    .put("state", snapshot.state)
             )
         }
 

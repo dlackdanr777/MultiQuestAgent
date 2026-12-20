@@ -236,7 +236,11 @@ object CaptureStateStore {
      * 프레임 카운터와 시각을 같은 임계구역에서 갱신합니다.
      * 반환값은 갱신 후 프레임 번호입니다.
      */
-    fun updateFrameStatus(): Long = synchronized(lock) {
+    fun updateFrameStatus(expectedStreamGeneration: Int): Long = synchronized(lock) {
+        if (streamGenerationValue != expectedStreamGeneration) {
+            return@synchronized 0L
+        }
+
         encodedFrameCountValue += 1L
         lastFrameAtEpochMsValue = System.currentTimeMillis()
         lastFrameAtElapsedMsValue = SystemClock.elapsedRealtime()

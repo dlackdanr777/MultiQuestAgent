@@ -178,6 +178,8 @@ object AgentStatus {
             .put("captureCleanupInProgress", CaptureService.isCleanupInProgress)
             .put("activeCaptureOperationId", capture.activeOperationId)
             .put("lastCaptureError", capture.lastErrorMessage)
+            .put("captureRecovery", CaptureRecoveryManager.statusJson())
+            .put("autoCapturePause", AutoCapturePauseStore.toJson(appContext))
 
             .put("keepAliveEnabled", KeepAliveController.isEnabled)
             .put("cpuWakeLockHeld", KeepAliveController.isCpuWakeLockHeld)
