@@ -16,8 +16,8 @@ class AgentNsdAdvertiser(context: Context) {
         // WPF 검색 타입: "_multiquest-agent._tcp.local."
         private const val SERVICE_TYPE = "_multiquest-agent._tcp."
 
-        private const val INITIAL_RETRY_MS = 1_000L
-        private const val MAX_RETRY_MS = 30_000L
+        private const val INITIAL_RETRY_MS =
+            AgentNsdRetryPolicy.INITIAL_RETRY_MS
     }
 
     private enum class State {
@@ -328,7 +328,7 @@ class AgentNsdAdvertiser(context: Context) {
         val delayMs = retryDelayMs
 
         retryDelayMs =
-            (retryDelayMs * 2L).coerceAtMost(MAX_RETRY_MS)
+            AgentNsdRetryPolicy.nextDelayMs(retryDelayMs)
 
         val runnable = Runnable {
             retryRunnable = null

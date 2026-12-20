@@ -117,4 +117,27 @@ class StableDeviceIdPolicyTest {
         assertFalse(decision.available)
         assertEquals(StableDeviceIdPolicy.STATE_UNAVAILABLE, decision.state)
     }
+
+    @Test
+    fun `valid Android ID becomes available after deferred registration`() {
+        val unavailable = StableDeviceIdPolicy.decide(
+            StableDeviceIdRead(true, null),
+            StableDeviceIdCache()
+        )
+        val recovered = StableDeviceIdPolicy.decide(
+            StableDeviceIdRead(true, "0123456789abcdef"),
+            unavailable.cache
+        )
+
+        assertFalse(unavailable.available)
+        assertTrue(recovered.available)
+        assertEquals(
+            "AD5DEB22ECE4097A",
+            recovered.deviceId
+        )
+        assertEquals(
+            StableDeviceIdPolicy.STATE_STABLE,
+            recovered.state
+        )
+    }
 }

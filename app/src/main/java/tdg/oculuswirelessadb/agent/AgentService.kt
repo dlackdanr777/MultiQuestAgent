@@ -1268,20 +1268,14 @@ class AgentService : Service() {
     /**
      * Wi-Fi 재연결 또는 IP 변경 뒤 NSD 광고를 안전하게 다시 등록합니다.
      *
-     * AgentNsdAdvertiser에 reRegister()가 없어도 동작하도록
-     * 기존 광고를 해제한 뒤 잠시 기다렸다가 register()를 다시 호출합니다.
+     * AgentNsdAdvertiser의 상태 기계가 현재 콜백 완료를 확인한 뒤
+     * 기존 광고를 해제하고 새 광고를 등록하도록 마지막 요청만 전달합니다.
      */
     private fun scheduleNsdReregister() {
         cancelPendingNsdReregister()
 
         if (!::nsdAdvertiser.isInitialized || statusPort <= 0) {
             return
-        }
-
-        try {
-            nsdAdvertiser.unregister()
-        } catch (e: Exception) {
-            Log.w(TAG, "NSD unregister before re-register failed", e)
         }
 
         val runnable = Runnable {
@@ -1299,7 +1293,8 @@ class AgentService : Service() {
 
                 Log.i(
                     TAG,
-                    "NSD re-registered. statusPort=$statusPort rtspPort=$RTSP_PORT"
+                    "NSD re-registration requested. " +
+                            "statusPort=$statusPort rtspPort=$RTSP_PORT"
                 )
             } catch (e: Exception) {
                 Log.e(TAG, "NSD re-register failed", e)
