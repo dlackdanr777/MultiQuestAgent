@@ -20,8 +20,6 @@ object AgentStatus {
 
     private const val TAG = "MQ-STATUS"
     private const val AGENT_VERSION = "rtsp-agent-1.7.1-stable-session-r2"
-    private const val API_VERSION = 7
-
     private const val BATTERY_CACHE_MS = 3_000L
     private const val THERMAL_CACHE_MS = 10_000L
     private const val STATUS_LOG_INTERVAL_MS = 10_000L
@@ -127,7 +125,7 @@ object AgentStatus {
 
         val json = JSONObject()
             .put("ok", true)
-            .put("apiVersion", API_VERSION)
+            .put("apiVersion", AgentHttpContract.API_VERSION)
 
             .put("deviceName", deviceName)
             .put("deviceNameSource", deviceNameSource)
@@ -207,7 +205,7 @@ object AgentStatus {
             temperatureC = temperatureC
         )
 
-        return json.toString()
+        return AgentHttpContract.verifyStatus(json).toString()
     }
 
     private fun batterySnapshot(context: Context): BatterySnapshot {
