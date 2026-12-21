@@ -603,6 +603,9 @@ class CaptureService : Service() {
             rtspServer = server
 
             val config = selectEncoderConfig()
+            val codec = MediaCodec.createEncoderByType(
+                MediaFormat.MIMETYPE_VIDEO_AVC
+            )
 
             val format = MediaFormat.createVideoFormat(
                 MediaFormat.MIMETYPE_VIDEO_AVC,
@@ -638,15 +641,19 @@ class CaptureService : Service() {
                 } catch (_: Exception) {
                 }
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    !codec.name.equals(
+                        "c2.android.avc.encoder",
+                        ignoreCase = true
+                    )
+                ) {
                     try {
                         setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
                     } catch (_: Exception) {
                     }
                 }
             }
-
-            val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
 
             codec.configure(
                 format,
