@@ -20,6 +20,7 @@ internal object AgentManagementState {
         val lastError: String,
         val networkAvailable: Boolean,
         val currentIpv4: String,
+        val networkRevision: Long,
         val managerConnected: Boolean,
         val lastManagerRequestAtElapsedMs: Long
     )
@@ -162,6 +163,7 @@ internal object AgentManagementState {
             elapsedRealtimeMs - last <= MANAGER_CONNECTION_TIMEOUT_MS
     }
 
+    @Synchronized
     fun snapshot(
         elapsedRealtimeMs: Long = SystemClock.elapsedRealtime()
     ): Snapshot {
@@ -172,6 +174,7 @@ internal object AgentManagementState {
             lastError = lastError,
             networkAvailable = networkAvailable,
             currentIpv4 = currentIpv4,
+            networkRevision = networkRevision,
             managerConnected = isManagerConnectedAt(elapsedRealtimeMs),
             lastManagerRequestAtElapsedMs = lastManagerRequestAtElapsedMs
         )
@@ -199,5 +202,71 @@ internal object AgentManagerRequestPolicy {
             (path == "/" || path == "/status") &&
             managerHeader ==
             AgentManagementState.MANAGER_REQUEST_VALUE
+    }
+}
+
+internal object AgentCommandTargetPolicy {
+    private const val BOUND_COMMAND_PREFIX =
+        "/command/target/"
+
+    data class BoundCommand(
+        val expectedDeviceId: String,
+        val commandPath: String
+    )
+
+    fun isBoundPath(path: String): Boolean =
+        path.startsWith(BOUND_COMMAND_PREFIX)
+
+    fun resolveBoundCommand(path: String): BoundCommand? {
+        if (!isBoundPath(path)) {
+            return null
+        }
+
+        val remainder =
+            path.removePrefix(BOUND_COMMAND_PREFIX)
+        val separator = remainder.indexOf('/')
+        if (
+            separator <= 0 ||
+            separator >= remainder.length - 1
+        ) {
+            return null
+        }
+
+        val expectedDeviceId =
+            remainder.substring(0, separator)
+        val commandName =
+            remainder.substring(separator + 1)
+        if (
+            !StableDeviceIdPolicy.isValidDeviceId(
+                expectedDeviceId
+            ) ||
+            commandName.contains('/')
+        ) {
+            return null
+        }
+
+        return BoundCommand(
+            expectedDeviceId = expectedDeviceId,
+            commandPath = "/command/$commandName"
+        )
+    }
+
+    fun shouldReject(
+        expectedDeviceId: String?,
+        actualDeviceId: String
+    ): Boolean {
+        if (expectedDeviceId.isNullOrBlank()) {
+            return false
+        }
+        return !StableDeviceIdPolicy.isValidDeviceId(
+            expectedDeviceId
+        ) ||
+            !StableDeviceIdPolicy.isValidDeviceId(
+                actualDeviceId
+            ) ||
+            !expectedDeviceId.equals(
+                actualDeviceId,
+                ignoreCase = true
+            )
     }
 }

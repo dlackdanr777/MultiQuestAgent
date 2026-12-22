@@ -192,6 +192,14 @@ class CaptureService : Service() {
         val elapsedMs: Long
     )
 
+    private data class PendingStopRequest(
+        val generation: Long,
+        val finalState: String,
+        val stopProjection: Boolean,
+        val errorMessage: String,
+        val reason: String
+    )
+
     @Volatile
     private var projection: MediaProjection? = null
 
@@ -229,6 +237,9 @@ class CaptureService : Service() {
 
     @Volatile
     private var stopSelfWhenCleanupDone = false
+
+    @Volatile
+    private var pendingStopRequest: PendingStopRequest? = null
 
     @Volatile
     private var lifecycleGeneration = 0L
@@ -345,12 +356,11 @@ class CaptureService : Service() {
             }
 
             if (
-                !isStopping &&
-                (
-                        state == CaptureStateStore.STATE_STARTING ||
-                                state == CaptureStateStore.STATE_RUNNING ||
-                                startScheduled
-                        )
+                isStopping ||
+                isCleanupInProgress ||
+                state == CaptureStateStore.STATE_STARTING ||
+                state == CaptureStateStore.STATE_RUNNING ||
+                startScheduled
             ) {
                 Log.w(
                     TAG,
@@ -563,7 +573,6 @@ class CaptureService : Service() {
 
             isCleanupInProgress = true
             cleanupCaptureResources(stopProjection = true)
-            isCleanupInProgress = false
 
             if (!isCurrentSession(sessionIdentity)) {
                 Log.i(
@@ -573,9 +582,19 @@ class CaptureService : Service() {
                             sessionIdentity.lifecycleGeneration +
                             " current=$lifecycleGeneration"
                 )
+                val pendingStop =
+                    pendingStopRequest
+                if (isStopping && pendingStop != null) {
+                    finalizeStopRequest(
+                        pendingStop.generation
+                    )
+                } else {
+                    isCleanupInProgress = false
+                }
                 return
             }
 
+            isCleanupInProgress = false
             isStopping = false
 
             val projectionManager =
@@ -630,6 +649,12 @@ class CaptureService : Service() {
 
                 onClientDisconnected = {
                     handleRtspClientDisconnected()
+                }
+
+                onStaticKeyframeReplayed = {
+                    CaptureStateStore.recordStaticFrameReplay(
+                        sessionIdentity.streamGeneration
+                    )
                 }
 
                 start()
@@ -1249,17 +1274,20 @@ class CaptureService : Service() {
             stopSelfWhenCleanupDone = true
         }
 
-        if (isCleanupInProgress && !isStopping) {
-            val cancelledGeneration = bumpLifecycleGeneration()
-            isStopping = true
-            Log.i(
-                TAG,
-                "stopCapture requested during cleanup. reason=$reason generation=$cancelledGeneration"
-            )
-            return
-        }
-
         if (isStopping) {
+            val existing = pendingStopRequest
+            if (
+                existing != null &&
+                finalState == CaptureStateStore.STATE_STOPPED
+            ) {
+                pendingStopRequest =
+                    existing.copy(
+                        finalState = finalState,
+                        stopProjection = true,
+                        errorMessage = errorMessage,
+                        reason = reason
+                    )
+            }
             Log.i(
                 TAG,
                 "stopCapture merged: already stopping. reason=$reason stopSelfAfter=$stopSelfAfter"
@@ -1267,9 +1295,19 @@ class CaptureService : Service() {
             return
         }
 
+        val joinedExistingCleanup =
+            isCleanupInProgress
         val stopGeneration = bumpLifecycleGeneration()
         isStopping = true
         isCleanupInProgress = true
+        pendingStopRequest =
+            PendingStopRequest(
+                generation = stopGeneration,
+                finalState = finalState,
+                stopProjection = stopProjection,
+                errorMessage = errorMessage,
+                reason = reason
+            )
 
         Log.i(
             TAG,
@@ -1286,102 +1324,133 @@ class CaptureService : Service() {
 
         CaptureStateStore.updateRtspClientCount(0)
 
+        if (joinedExistingCleanup) {
+            Log.i(
+                TAG,
+                "stopCapture joined existing cleanup. " +
+                        "reason=$reason generation=$stopGeneration"
+            )
+            return
+        }
+
         serviceScope.launch(captureDispatcher) {
             cleanupCaptureResources(stopProjection = stopProjection)
+            finalizeStopRequest(stopGeneration)
+        }
+    }
 
-            mainHandler.post {
-                isCleanupInProgress = false
+    private fun finalizeStopRequest(generation: Long) {
+        mainHandler.post {
+            val request = pendingStopRequest
+            if (
+                request == null ||
+                request.generation != generation ||
+                request.generation != lifecycleGeneration
+            ) {
+                Log.i(
+                    TAG,
+                    "Stop finalization skipped: stale generation. " +
+                            "stopGeneration=$generation " +
+                            "current=$lifecycleGeneration"
+                )
+                return@post
+            }
 
-                if (stopGeneration != lifecycleGeneration) {
-                    Log.i(
-                        TAG,
-                        "Stop finalization skipped: stale generation. " +
-                                "stopGeneration=$stopGeneration current=$lifecycleGeneration"
+            pendingStopRequest = null
+            isCleanupInProgress = false
+
+            when (request.finalState) {
+                CaptureStateStore.STATE_STOPPED -> {
+                    CaptureStateStore.markStopped()
+                }
+
+                CaptureStateStore.STATE_ERROR -> {
+                    CaptureStateStore.setError(
+                        request.errorMessage.ifBlank {
+                            "capture_error"
+                        }
                     )
-                    return@post
                 }
 
-                when (finalState) {
-                    CaptureStateStore.STATE_STOPPED -> {
-                        CaptureStateStore.markStopped()
-                    }
+                else -> {
+                    CaptureStateStore.clearToIdle()
+                }
+            }
 
-                    CaptureStateStore.STATE_ERROR -> {
-                        CaptureStateStore.setError(
-                            errorMessage.ifBlank { "capture_error" }
-                        )
-                    }
-
-                    else -> {
-                        CaptureStateStore.clearToIdle()
+            val operationId = activeOperationId
+            val recoveryGeneration = activeRecoveryGeneration
+            val failureMessage =
+                request.errorMessage.ifBlank {
+                    request.reason.ifBlank {
+                        "capture_stopped"
                     }
                 }
+            if (
+                operationId.isNotBlank() &&
+                AgentOperationStore.isPending(operationId)
+            ) {
+                AgentOperationStore.fail(
+                    operationId,
+                    failureMessage,
+                    retryable =
+                        request.finalState !=
+                            CaptureStateStore.STATE_STOPPED
+                )
+            }
 
-                val operationId = activeOperationId
-                val recoveryGeneration = activeRecoveryGeneration
-                val failureMessage =
-                    errorMessage.ifBlank {
-                        reason.ifBlank { "capture_stopped" }
-                    }
-                if (
-                    operationId.isNotBlank() &&
-                    AgentOperationStore.isPending(operationId)
-                ) {
-                    AgentOperationStore.fail(
+            if (recoveryGeneration > 0L) {
+                val cancelled =
+                    request.finalState ==
+                        CaptureStateStore.STATE_STOPPED
+                val recoveryEnd = if (cancelled) {
+                    CaptureRecoveryManager.cancel(
                         operationId,
-                        failureMessage,
-                        retryable = finalState != CaptureStateStore.STATE_STOPPED
+                        recoveryGeneration
+                    )
+                } else {
+                    CaptureRecoveryManager.fail(
+                        operationId,
+                        recoveryGeneration
                     )
                 }
 
-                if (recoveryGeneration > 0L) {
-                    val cancelled =
-                        finalState == CaptureStateStore.STATE_STOPPED
-                    val recoveryEnd = if (cancelled) {
-                        CaptureRecoveryManager.cancel(
-                            operationId,
-                            recoveryGeneration
-                        )
-                    } else {
-                        CaptureRecoveryManager.fail(
-                            operationId,
-                            recoveryGeneration
-                        )
-                    }
-
-                    if (recoveryEnd != null) {
-                        CaptureRecoveryDiagnostics.record(
-                            context = this@CaptureService,
-                            event = if (cancelled) "cancelled" else "failed",
-                            operationId = operationId,
-                            recoveryGeneration = recoveryGeneration,
-                            trigger = activeStartReason,
-                            failure = failureMessage,
-                            retryAfterMs = recoveryEnd.retryAfterMs,
-                            elapsedMs = (
-                                    SystemClock.elapsedRealtime() -
-                                            recoveryEnd.session
-                                                .startedAtElapsedMs
-                                    ).coerceAtLeast(0L)
-                        )
-                    }
+                if (recoveryEnd != null) {
+                    CaptureRecoveryDiagnostics.record(
+                        context = this@CaptureService,
+                        event =
+                            if (cancelled) {
+                                "cancelled"
+                            } else {
+                                "failed"
+                            },
+                        operationId = operationId,
+                        recoveryGeneration = recoveryGeneration,
+                        trigger = activeStartReason,
+                        failure = failureMessage,
+                        retryAfterMs = recoveryEnd.retryAfterMs,
+                        elapsedMs = (
+                                SystemClock.elapsedRealtime() -
+                                        recoveryEnd.session
+                                            .startedAtElapsedMs
+                                ).coerceAtLeast(0L)
+                    )
                 }
+            }
 
-                activeOperationId = ""
-                activeStartReason = ""
-                activeRecoveryGeneration = 0L
-                activeStreamGeneration = 0
-                synchronized(sessionIdentityLock) {
-                    activeSessionIdentity = null
-                }
-                isServiceAlive = false
-                isStopping = false
+            activeOperationId = ""
+            activeStartReason = ""
+            activeRecoveryGeneration = 0L
+            activeStreamGeneration = 0
+            synchronized(sessionIdentityLock) {
+                activeSessionIdentity = null
+            }
+            isServiceAlive = false
+            isStopping = false
 
-                if (stopSelfWhenCleanupDone) {
-                    stopSelfWhenCleanupDone = false
-                    stopForegroundCompat()
-                    stopSelf()
-                }
+            if (stopSelfWhenCleanupDone) {
+                stopSelfWhenCleanupDone = false
+                stopForegroundCompat()
+                stopSelf()
             }
         }
     }
@@ -1513,6 +1582,7 @@ class CaptureService : Service() {
 
         isStopping = true
         isCleanupInProgress = true
+        pendingStopRequest = null
 
         stopPeriodicKeyFrameRequests()
 

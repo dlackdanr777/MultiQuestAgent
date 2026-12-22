@@ -42,6 +42,7 @@ object CaptureStateStore {
         val encodedFrameCount: Long,
         val lastFrameAtMs: Long,
         val frameAgeMs: Long,
+        val staticFrameReplayAgeMs: Long,
         val rtspClientCount: Int,
         val width: Int,
         val height: Int,
@@ -62,6 +63,7 @@ object CaptureStateStore {
     private var encodedFrameCountValue: Long = 0L
     private var lastFrameAtEpochMsValue: Long = 0L
     private var lastFrameAtElapsedMsValue: Long = 0L
+    private var lastStaticFrameReplayAtElapsedMsValue: Long = 0L
     private var rtspClientCountValue: Int = 0
 
     private var widthValue: Int = DEFAULT_WIDTH
@@ -178,6 +180,14 @@ object CaptureStateStore {
             } else {
                 elapsedSince(lastFrameAtElapsedMsValue)
             },
+            staticFrameReplayAgeMs =
+                if (lastStaticFrameReplayAtElapsedMsValue <= 0L) {
+                    -1L
+                } else {
+                    elapsedSince(
+                        lastStaticFrameReplayAtElapsedMsValue
+                    )
+                },
             rtspClientCount = rtspClientCountValue,
             width = widthValue,
             height = heightValue,
@@ -261,6 +271,21 @@ object CaptureStateStore {
         rtspClientCountValue = count.coerceAtLeast(0)
     }
 
+    fun recordStaticFrameReplay(
+        expectedStreamGeneration: Int
+    ): Boolean = synchronized(lock) {
+        if (
+            streamGenerationValue !=
+                expectedStreamGeneration
+        ) {
+            return@synchronized false
+        }
+
+        lastStaticFrameReplayAtElapsedMsValue =
+            SystemClock.elapsedRealtime()
+        true
+    }
+
     fun markFrozen(message: String = "") = synchronized(lock) {
         setStateLocked(STATE_FROZEN)
         if (message.isNotBlank()) {
@@ -331,6 +356,7 @@ object CaptureStateStore {
         encodedFrameCountValue = 0L
         lastFrameAtEpochMsValue = 0L
         lastFrameAtElapsedMsValue = 0L
+        lastStaticFrameReplayAtElapsedMsValue = 0L
         rtspClientCountValue = 0
     }
 

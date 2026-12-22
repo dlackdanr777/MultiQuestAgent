@@ -607,7 +607,10 @@ class AgentService : Service() {
         return CaptureService.isServiceAlive &&
                 snapshot.state == CaptureStateStore.STATE_RUNNING &&
                 snapshot.encodedFrameCount > 0L &&
-                snapshot.frameAgeMs in 0..STALE_RUNNING_FRAME_MS
+                (
+                    snapshot.frameAgeMs
+                        in 0..STALE_RUNNING_FRAME_MS
+                    )
     }
 
     private fun attemptTransportRepair(): Boolean {

@@ -24,13 +24,18 @@ class RtspH264TcpServer(private val port: Int) {
         private const val RTCP_CHANNEL = 1
 
         private const val MAX_SINGLE_NAL_SIZE = 1200
+        private const val STATIC_FRAME_REPLAY_INTERVAL_NS =
+            500_000_000L
     }
 
     private var serverSocket: ServerSocket? = null
     private val clients = CopyOnWriteArrayList<RtspClient>()
+    private val keyframeCache = RtspH264KeyframeCache()
+    private val transmissionLock = Any()
 
     var onClientConnected: (() -> Unit)? = null
     var onClientDisconnected: (() -> Unit)? = null
+    var onStaticKeyframeReplayed: (() -> Unit)? = null
 
     @Volatile
     private var sps: ByteArray? = null
@@ -46,6 +51,9 @@ class RtspH264TcpServer(private val port: Int) {
 
     @Volatile
     private var rtpTimestampBase: Long = 0L
+
+    @Volatile
+    private var lastAccessUnitAtNs: Long = 0L
 
     fun start() {
         stop()
@@ -91,10 +99,31 @@ class RtspH264TcpServer(private val port: Int) {
                                 updateClientCount()
                             }
                         }
+
                     } catch (e: Exception) {
                         if (started) {
                             Log.w(TAG, "Accept failed: ${e.message}")
                         }
+                    }
+                }
+            }
+
+            thread(
+                name = "mq-rtsp-static-replay",
+                isDaemon = true
+            ) {
+                while (started) {
+                    try {
+                        Thread.sleep(250L)
+                        replayStaticKeyframeIfNeeded()
+                    } catch (_: InterruptedException) {
+                        return@thread
+                    } catch (e: Exception) {
+                        Log.w(
+                            TAG,
+                            "Static keyframe replay failed: " +
+                                (e.message ?: e.javaClass.simpleName)
+                        )
                     }
                 }
             }
@@ -105,6 +134,8 @@ class RtspH264TcpServer(private val port: Int) {
 
     fun stop() {
         started = false
+        keyframeCache.clear()
+        lastAccessUnitAtNs = 0L
 
         try {
             serverSocket?.close()
@@ -177,6 +208,9 @@ class RtspH264TcpServer(private val port: Int) {
 
             if (newSps != null) sps = newSps
             if (newPps != null) pps = newPps
+            if (newSps != null || newPps != null) {
+                keyframeCache.clear()
+            }
 
             Log.i(TAG, "Format updated. SPS=${sps?.size ?: 0} PPS=${pps?.size ?: 0}")
         } catch (e: Exception) {
@@ -197,6 +231,7 @@ class RtspH264TcpServer(private val port: Int) {
             if (foundPps != null) pps = foundPps
 
             if (foundSps != null || foundPps != null) {
+                keyframeCache.clear()
                 Log.i(
                     TAG,
                     "Config data updated. SPS=${sps?.size ?: 0} PPS=${pps?.size ?: 0}"
@@ -226,17 +261,62 @@ class RtspH264TcpServer(private val port: Int) {
             return
         }
 
-        // 중요:
-        // 외부 timestamp90k는 사용하지 않습니다.
-        // MediaCodec presentationTimeUs나 currentTimeMillis 기반 값이 그대로 들어오면
-        // RTP 90kHz timebase와 맞지 않아 VLC가 첫 프레임 이후 갱신하지 못할 수 있습니다.
-        val rtpTimestamp = currentRtpTimestamp90k()
+        if (isKeyFrame) {
+            keyframeCache.replace(nals)
+        }
+        lastAccessUnitAtNs = System.nanoTime()
 
-        clients.forEach { client ->
-            if (client.isPlaying) {
-                client.sendAccessUnit(nals, rtpTimestamp, isKeyFrame)
+        synchronized(transmissionLock) {
+            // 외부 timestamp90k는 사용하지 않습니다. 동일 lock에서 timestamp
+            // 계산과 전송을 함께 마쳐 replay가 더 오래된 timestamp를 보내지 않게 합니다.
+            val rtpTimestamp = currentRtpTimestamp90k()
+
+            clients.forEach { client ->
+                if (client.isPlaying) {
+                    client.sendAccessUnit(
+                        nals,
+                        rtpTimestamp,
+                        isKeyFrame
+                    )
+                }
             }
         }
+    }
+
+    private fun replayStaticKeyframeIfNeeded() {
+        if (
+            clients.none { it.isPlaying } ||
+            System.nanoTime() - lastAccessUnitAtNs <
+                STATIC_FRAME_REPLAY_INTERVAL_NS
+        ) {
+            return
+        }
+
+        val cachedKeyframe =
+            keyframeCache.snapshot()
+                ?: return
+        synchronized(transmissionLock) {
+            if (
+                System.nanoTime() - lastAccessUnitAtNs <
+                    STATIC_FRAME_REPLAY_INTERVAL_NS
+            ) {
+                return
+            }
+
+            val timestamp =
+                currentRtpTimestamp90k()
+            clients.forEach { client ->
+                if (client.isPlaying) {
+                    client.sendAccessUnit(
+                        cachedKeyframe,
+                        timestamp,
+                        isKeyFrame = true
+                    )
+                }
+            }
+            lastAccessUnitAtNs = System.nanoTime()
+        }
+        onStaticKeyframeReplayed?.invoke()
     }
 
     private fun copyBuffer(buffer: ByteBuffer): ByteArray {
@@ -595,26 +675,65 @@ class RtspH264TcpServer(private val port: Int) {
             isPlaying = true
             updateClientCount()
 
-            val timestamp = currentRtpTimestamp90k()
-            val startSeq = sequence
+            var timestamp: Long
+            var startSeq: Int
+            var cachedKeyframeReplayed = false
+            synchronized(transmissionLock) {
+                timestamp = currentRtpTimestamp90k()
+                startSeq = sequence
 
-            respond(
-                cseq = cseq,
-                code = 200,
-                headers = mapOf(
-                    "Session" to sessionId,
-                    "Range" to "npt=0.000-",
-                    "RTP-Info" to "url=trackID=1;seq=$startSeq;rtptime=$timestamp"
+                respond(
+                    cseq = cseq,
+                    code = 200,
+                    headers = mapOf(
+                        "Session" to sessionId,
+                        "Range" to "npt=0.000-",
+                        "RTP-Info" to
+                            "url=trackID=1;" +
+                            "seq=$startSeq;rtptime=$timestamp"
+                    )
                 )
-            )
+
+                val cachedKeyframe =
+                    keyframeCache.snapshot()
+                if (cachedKeyframe != null) {
+                    sendAccessUnit(
+                        cachedKeyframe,
+                        timestamp,
+                        isKeyFrame = true
+                    )
+                    Log.i(
+                        TAG,
+                        "Cached keyframe replayed. " +
+                            "session=$sessionId " +
+                            "nals=${cachedKeyframe.size}"
+                    )
+                    cachedKeyframeReplayed = true
+                } else {
+                    sps?.let {
+                        sendNal(
+                            it,
+                            timestamp,
+                            marker = false
+                        )
+                    }
+                    pps?.let {
+                        sendNal(
+                            it,
+                            timestamp,
+                            marker = true
+                        )
+                    }
+                }
+            }
 
             if (!playNotified) {
                 playNotified = true
                 onClientConnected?.invoke()
             }
-
-            sps?.let { sendNal(it, timestamp, marker = false) }
-            pps?.let { sendNal(it, timestamp, marker = true) }
+            if (cachedKeyframeReplayed) {
+                onStaticKeyframeReplayed?.invoke()
+            }
 
             Log.i(
                 TAG,
@@ -630,6 +749,7 @@ class RtspH264TcpServer(private val port: Int) {
             )
         }
 
+        @Synchronized
         fun sendAccessUnit(
             nals: List<ByteArray>,
             timestamp: Long,
@@ -819,5 +939,30 @@ class RtspH264TcpServer(private val port: Int) {
         } else {
             "42e01f"
         }
+    }
+}
+
+internal class RtspH264KeyframeCache {
+    @Volatile
+    private var keyframe: List<ByteArray>? = null
+
+    fun replace(nals: List<ByteArray>) {
+        if (nals.isEmpty()) {
+            return
+        }
+
+        keyframe =
+            nals.map { nal ->
+                nal.copyOf()
+            }
+    }
+
+    fun snapshot(): List<ByteArray>? =
+        keyframe?.map { nal ->
+            nal.copyOf()
+        }
+
+    fun clear() {
+        keyframe = null
     }
 }

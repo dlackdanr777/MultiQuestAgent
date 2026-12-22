@@ -139,20 +139,19 @@ object AgentStatus {
             "generated"
         }
 
-        val ip = currentIpv4(appContext) ?: "0.0.0.0"
+        val management = AgentManagementState.snapshot()
+        val ip = management.currentIpv4.ifBlank { "0.0.0.0" }
         val capture = CaptureStateStore.snapshot()
         val battery = batterySnapshot(appContext)
         val thermal = thermalSnapshot(appContext)
         val power = powerSnapshot(appContext)
-        val management = AgentManagementState.snapshot()
 
         val rtspUrl =
             AgentRtspEndpointPolicy.currentUrl(
                 ipv4 = ip,
                 rtspPort = rtspPort,
                 streamGeneration =
-                    capture.streamGeneration,
-                storedUrl = capture.rtspUrl
+                    capture.streamGeneration
             )
 
         val temperatureC = if (battery.temperatureTenthsC >= 0) {
@@ -164,6 +163,10 @@ object AgentStatus {
         val json = JSONObject()
             .put("ok", true)
             .put("apiVersion", AgentHttpContract.API_VERSION)
+            .put(
+                "commandTargetValidationSupported",
+                true
+            )
 
             .put("deviceName", deviceName)
             .put("deviceNameSource", deviceNameSource)
@@ -201,6 +204,10 @@ object AgentStatus {
             .put("managementServerError", management.lastError)
             .put("managementNetworkAvailable", management.networkAvailable)
             .put("managementIpv4", management.currentIpv4)
+            .put(
+                "managementNetworkRevision",
+                management.networkRevision
+            )
             .put("managerConnected", management.managerConnected)
             .put(
                 "lastManagerRequestAtElapsedMs",
@@ -223,6 +230,10 @@ object AgentStatus {
             .put("encodedFrameCount", capture.encodedFrameCount)
             .put("lastFrameAtMs", capture.lastFrameAtMs)
             .put("frameAgeMs", capture.frameAgeMs)
+            .put(
+                "staticFrameReplayAgeMs",
+                capture.staticFrameReplayAgeMs
+            )
             .put("stateDurationMs", capture.stateDurationMs)
             .put("rtspClientCount", capture.rtspClientCount)
 
@@ -447,14 +458,13 @@ internal object AgentRtspEndpointPolicy {
     fun currentUrl(
         ipv4: String,
         rtspPort: Int,
-        streamGeneration: Int,
-        storedUrl: String
+        streamGeneration: Int
     ): String {
         if (
             ipv4.isBlank() ||
             ipv4 == "0.0.0.0"
         ) {
-            return storedUrl
+            return ""
         }
         return "rtsp://$ipv4:$rtspPort/live/" +
             streamGeneration

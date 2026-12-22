@@ -235,15 +235,83 @@ class SimpleStatusHttpServer(
 
                 val body = String(bodyBytes, StandardCharsets.UTF_8)
 
+                var effectiveCommandPath = path
                 if (path.startsWith("/command/")) {
-                    Log.i(TAG, "HTTP command: $method $path bodyBytes=${bodyBytes.size}")
-                    AgentLog.i(TAG, "HTTP command: $method $path")
+                    val boundCommand =
+                        AgentCommandTargetPolicy
+                            .resolveBoundCommand(path)
+                    val expectedDeviceId =
+                        headers[
+                            "x-multiquest-expected-deviceid"
+                        ]
+                    val actualDeviceId =
+                        AgentStatus.deviceId(appContext)
+                    val targetRejected =
+                        AgentCommandTargetPolicy.shouldReject(
+                            expectedDeviceId,
+                            actualDeviceId
+                        )
+                    val boundRouteRejected =
+                        AgentCommandTargetPolicy.isBoundPath(
+                            path
+                        ) &&
+                        (
+                            boundCommand == null ||
+                                expectedDeviceId.isNullOrBlank() ||
+                                !boundCommand
+                                    .expectedDeviceId
+                                    .equals(
+                                        expectedDeviceId,
+                                        ignoreCase = true
+                                    )
+                            )
+                    Log.d(
+                        TAG,
+                        "Command target guard. " +
+                            "expected=${expectedDeviceId ?: "<none>"} " +
+                            "observed=$actualDeviceId " +
+                            "rejected=$targetRejected"
+                    )
+                    if (
+                        targetRejected ||
+                        boundRouteRejected
+                    ) {
+                        writeJsonResponse(
+                            socket = socket,
+                            statusCode = 409,
+                            json = jsonError(
+                                code =
+                                    "device_identity_mismatch",
+                                message =
+                                    "expected=$expectedDeviceId " +
+                                        "observed=$actualDeviceId"
+                            )
+                        )
+                        return
+                    }
+
+                    if (boundCommand != null) {
+                        effectiveCommandPath =
+                            boundCommand.commandPath
+                    }
+
+                    Log.i(
+                        TAG,
+                        "HTTP command: $method " +
+                            "$effectiveCommandPath " +
+                            "bodyBytes=${bodyBytes.size}"
+                    )
+                    AgentLog.i(
+                        TAG,
+                        "HTTP command: $method " +
+                            effectiveCommandPath
+                    )
                 }
 
                 routeRequest(
                     socket = socket,
                     method = method,
-                    path = path,
+                    path = effectiveCommandPath,
                     body = body
                 )
                 if (isManagerStatusRequest) {

@@ -114,16 +114,71 @@ class AgentManagementStateTest {
     }
 
     @Test
+    fun `command target mismatch is rejected before state change`() {
+        assertTrue(
+            AgentCommandTargetPolicy.shouldReject(
+                "AAAAAAAAAAAAAAAA",
+                "BBBBBBBBBBBBBBBB"
+            )
+        )
+        assertFalse(
+            AgentCommandTargetPolicy.shouldReject(
+                "AAAAAAAAAAAAAAAA",
+                "AAAAAAAAAAAAAAAA"
+            )
+        )
+        assertFalse(
+            AgentCommandTargetPolicy.shouldReject(
+                null,
+                "AAAAAAAAAAAAAAAA"
+            )
+        )
+    }
+
+    @Test
+    fun `bound command route isolates replacement legacy agent`() {
+        val route =
+            AgentCommandTargetPolicy.resolveBoundCommand(
+                "/command/target/AAAAAAAAAAAAAAAA/restartCapture"
+            )
+
+        assertTrue(route != null)
+        assertTrue(
+            route?.expectedDeviceId ==
+                "AAAAAAAAAAAAAAAA"
+        )
+        assertTrue(
+            route?.commandPath ==
+                "/command/restartCapture"
+        )
+        assertTrue(
+            AgentCommandTargetPolicy.isBoundPath(
+                "/command/target/AAAAAAAAAAAAAAAA/restartCapture"
+            )
+        )
+        assertTrue(
+            AgentCommandTargetPolicy.resolveBoundCommand(
+                "/command/target/invalid/restartCapture"
+            ) == null
+        )
+    }
+
+    @Test
     fun `RTSP URL follows current IPv4 without restarting capture`() {
         assertTrue(
             AgentRtspEndpointPolicy.currentUrl(
                 ipv4 = "10.0.2.16",
                 rtspPort = 8554,
-                streamGeneration = 7,
-                storedUrl =
-                    "rtsp://10.0.2.15:8554/live/7"
+                streamGeneration = 7
             ) ==
                 "rtsp://10.0.2.16:8554/live/7"
+        )
+        assertTrue(
+            AgentRtspEndpointPolicy.currentUrl(
+                ipv4 = "0.0.0.0",
+                rtspPort = 8554,
+                streamGeneration = 7
+            ).isBlank()
         )
     }
 }
