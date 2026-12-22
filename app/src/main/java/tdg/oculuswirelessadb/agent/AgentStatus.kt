@@ -112,6 +112,7 @@ object AgentStatus {
         val battery = batterySnapshot(appContext)
         val thermal = thermalSnapshot(appContext)
         val power = powerSnapshot(appContext)
+        val management = AgentManagementState.snapshot()
 
         val rtspUrl = capture.rtspUrl.ifBlank {
             "rtsp://$ip:$rtspPort/live/${capture.streamGeneration}"
@@ -157,6 +158,16 @@ object AgentStatus {
             .put("interactive", power.first)
             .put("deviceIdle", power.second)
             .put("deviceUptimeMs", SystemClock.elapsedRealtime())
+            .put("managementServerReady", management.httpState == AgentManagementState.HTTP_READY)
+            .put("managementServerState", management.httpState)
+            .put("managementServerRetryCount", management.retryCount)
+            .put("managementServerError", management.lastError)
+            .put("managementNetworkAvailable", management.networkAvailable)
+            .put("managerConnected", management.managerConnected)
+            .put(
+                "lastManagerRequestAtElapsedMs",
+                management.lastManagerRequestAtElapsedMs
+            )
 
             .put("thermalStatus", thermal.status)
             .put("thermalStatusName", thermal.statusName)

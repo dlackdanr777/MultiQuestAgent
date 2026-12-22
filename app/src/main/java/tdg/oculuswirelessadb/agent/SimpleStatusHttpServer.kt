@@ -39,6 +39,11 @@ class SimpleStatusHttpServer(
     @Volatile
     private var serverSocket: ServerSocket? = null
 
+    val isRunning: Boolean
+        get() = serverSocket?.let { socket ->
+            !socket.isClosed
+        } == true
+
     var port: Int = 0
         private set
 
@@ -191,6 +196,20 @@ class SimpleStatusHttpServer(
                 val contentLength = headers["content-length"]
                     ?.toIntOrNull()
                     ?: 0
+
+                if (
+                    AgentManagerRequestPolicy.isManagerStatusRequest(
+                        method,
+                        path,
+                        headers[
+                            AgentManagementState
+                                .MANAGER_REQUEST_HEADER
+                                .lowercase(Locale.US)
+                        ]
+                    )
+                ) {
+                    AgentManagementState.markManagerRequest()
+                }
 
                 if (contentLength < 0 || contentLength > MAX_BODY_BYTES) {
                     writeJsonResponse(

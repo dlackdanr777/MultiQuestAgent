@@ -24,6 +24,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -47,6 +48,8 @@ class AgentService : Service() {
             "tdg.oculuswirelessadb.agent.REQUEST_CAPTURE_START"
         const val ACTION_REQUEST_CAPTURE_RESTART =
             "tdg.oculuswirelessadb.agent.REQUEST_CAPTURE_RESTART"
+        const val ACTION_RETRY_MANAGEMENT =
+            "tdg.oculuswirelessadb.agent.RETRY_MANAGEMENT"
 
         private const val EXTRA_REASON = "reason"
         private const val EXTRA_OPERATION_ID = "operationId"
@@ -94,6 +97,13 @@ class AgentService : Service() {
             } catch (_: Exception) {
                 context.stopService(Intent(context, AgentService::class.java))
             }
+        }
+
+        fun retryManagement(context: Context) {
+            val intent = Intent(context, AgentService::class.java).apply {
+                action = ACTION_RETRY_MANAGEMENT
+            }
+            ContextCompat.startForegroundService(context, intent)
         }
 
         fun requestCaptureStart(
@@ -160,11 +170,18 @@ class AgentService : Service() {
     private lateinit var httpServer: SimpleStatusHttpServer
     private lateinit var nsdAdvertiser: AgentNsdAdvertiser
 
+    @Volatile
     private var statusPort: Int = 0
     private var multicastLock: WifiManager.MulticastLock? = null
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var pendingNsdReregisterRunnable: Runnable? = null
+    private val networkSessionTracker =
+        AgentNetworkSessionTracker<Network>()
+    private val httpStartLock = Any()
+    private var httpStartJob: Job? = null
+    @Volatile
+    private var serviceActive = false
 
     @Volatile
     private var lastRecoveryAtElapsedMs: Long = 0L
@@ -235,6 +252,7 @@ class AgentService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        serviceActive = true
 
         createNotificationChannels()
         startAsForeground("MultiQuest Agent 실행 중")
@@ -248,23 +266,17 @@ class AgentService : Service() {
                 RTSP_PORT,
                 scope
             )
-            statusPort = httpServer.start()
+            nsdAdvertiser = AgentNsdAdvertiser(applicationContext)
         } catch (e: Exception) {
-            Log.e(TAG, "HTTP server start failed", e)
-            updateNotification(
-                "HTTP 서버 시작 실패: ${e.javaClass.simpleName}",
-                highPriority = true
-            )
-            stopSelf()
+            Log.e(TAG, "Management runtime create failed", e)
+            AgentManagementState.markHttpFailed(e)
             return
         }
-
-        nsdAdvertiser = AgentNsdAdvertiser(applicationContext)
-        nsdAdvertiser.register(statusPort, RTSP_PORT)
 
         registerNetworkCallback()
         registerPowerReceiver()
         startWatchdog()
+        requestHttpServerStart("SERVICE_CREATE")
 
         scheduleRecovery(
             reason = "SERVICE_START",
@@ -312,6 +324,11 @@ class AgentService : Service() {
                 )
             }
 
+            ACTION_RETRY_MANAGEMENT -> {
+                requestHttpServerStart("MANUAL_RETRY")
+                scheduleNsdReregister()
+            }
+
             else -> {
                 KeepAliveController.acquire(applicationContext)
 
@@ -326,6 +343,132 @@ class AgentService : Service() {
         }
 
         return START_STICKY
+    }
+
+    private fun requestHttpServerStart(reason: String) {
+        if (!::httpServer.isInitialized || !serviceActive) {
+            return
+        }
+
+        synchronized(httpStartLock) {
+            if (httpStartJob?.isActive == true) {
+                return
+            }
+
+            httpStartJob = scope.launch(Dispatchers.IO) {
+                startHttpServerWithRetry(reason)
+            }
+        }
+    }
+
+    private suspend fun startHttpServerWithRetry(reason: String) {
+        if (
+            httpServer.isRunning &&
+            statusPort in 1..65535
+        ) {
+            if (publishHttpReady(statusPort)) {
+                scheduleNsdReregister()
+            }
+            return
+        }
+
+        AgentManagementState.markHttpStarting()
+        var failureCount = 0
+
+        while (scope.isActive) {
+            try {
+                val port = httpServer.start()
+                if (!publishHttpReady(port)) {
+                    httpServer.stop()
+                    return
+                }
+                updateNotification(
+                    "MultiQuest Agent 실행 중",
+                    highPriority = false
+                )
+                scheduleNsdReregister()
+                Log.i(
+                    TAG,
+                    "Management HTTP ready. reason=$reason port=$port"
+                )
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failureCount++
+                if (!publishHttpFailure(e, failureCount)) {
+                    return
+                }
+                Log.e(
+                    TAG,
+                    "HTTP server start failed. reason=$reason " +
+                        "attempt=$failureCount",
+                    e
+                )
+
+                if (!AgentHttpRetryPolicy.isRetryable(e)) {
+                    if (!publishHttpPermanentFailure(e)) {
+                        return
+                    }
+                    updateNotification(
+                        "HTTP 서버 시작 실패 - 연결 다시 시도 필요",
+                        highPriority = true
+                    )
+                    return
+                }
+
+                val delayMs =
+                    AgentHttpRetryPolicy.nextDelayMs(failureCount)
+                updateNotification(
+                    "연결 다시 시도 중 (${delayMs / 1_000}초)",
+                    highPriority = true
+                )
+                delay(delayMs)
+            }
+        }
+
+    }
+
+    private fun publishHttpReady(port: Int): Boolean {
+        synchronized(httpStartLock) {
+            if (!serviceActive || !scope.isActive) {
+                AgentManagementState.markHttpStopped()
+                return false
+            }
+            statusPort = port
+            AgentManagementState.markHttpReady(port)
+            return true
+        }
+    }
+
+    private fun publishHttpFailure(
+        error: Throwable,
+        failureCount: Int
+    ): Boolean {
+        synchronized(httpStartLock) {
+            if (!serviceActive || !scope.isActive) {
+                AgentManagementState.markHttpStopped()
+                return false
+            }
+            AgentManagementState.markHttpRetrying(
+                failure = error,
+                failureCount = failureCount
+            )
+            return true
+        }
+    }
+
+    private fun publishHttpPermanentFailure(
+        error: Throwable
+    ): Boolean {
+        synchronized(httpStartLock) {
+            if (!serviceActive || !scope.isActive) {
+                AgentManagementState.markHttpStopped()
+                return false
+            }
+            AgentManagementState.markHttpFailed(error)
+            return true
+        }
     }
 
     private fun startWatchdog() {
@@ -1232,9 +1375,17 @@ class AgentService : Service() {
 
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                KeepAliveController.acquire(applicationContext)
+                if (networkSessionTracker.onAvailable(network)) {
+                    Log.i(
+                        TAG,
+                        "Wi-Fi network available. generation=" +
+                            networkSessionTracker.currentGeneration()
+                    )
+                }
+                AgentManagementState.markNetworkAvailable()
 
                 mainHandler.post {
+                    requestHttpServerStart("NETWORK_AVAILABLE")
                     scheduleNsdReregister()
                 }
 
@@ -1248,11 +1399,61 @@ class AgentService : Service() {
             }
 
             override fun onLost(network: Network) {
-                Log.w(TAG, "Wi-Fi network lost")
+                if (!networkSessionTracker.onLost(network)) {
+                    Log.d(TAG, "Ignore stale Wi-Fi network lost")
+                    return
+                }
+
+                if (networkSessionTracker.hasCurrentNetwork()) {
+                    AgentManagementState.markNetworkAvailable()
+                    Log.i(
+                        TAG,
+                        "Active Wi-Fi lost; using fallback network"
+                    )
+                    mainHandler.post {
+                        requestHttpServerStart("NETWORK_FALLBACK")
+                        scheduleNsdReregister()
+                    }
+                } else {
+                    AgentManagementState.markNetworkUnavailable()
+                    Log.w(TAG, "Active Wi-Fi network lost")
+                    mainHandler.post {
+                        cancelPendingNsdReregister()
+                        if (::nsdAdvertiser.isInitialized) {
+                            nsdAdvertiser.unregister()
+                        }
+                    }
+                }
             }
 
             override fun onUnavailable() {
+                networkSessionTracker.onUnavailable()
+                AgentManagementState.markNetworkUnavailable()
+                mainHandler.post {
+                    cancelPendingNsdReregister()
+                    if (::nsdAdvertiser.isInitialized) {
+                        nsdAdvertiser.unregister()
+                    }
+                }
                 Log.w(TAG, "Wi-Fi network unavailable")
+            }
+
+            override fun onLinkPropertiesChanged(
+                network: Network,
+                linkProperties: android.net.LinkProperties
+            ) {
+                if (
+                    !networkSessionTracker.isCurrent(network) ||
+                    AgentStatus.currentIpv4(applicationContext) == null
+                ) {
+                    return
+                }
+
+                AgentManagementState.markNetworkAvailable()
+                mainHandler.post {
+                    requestHttpServerStart("NETWORK_LINK_CHANGED")
+                    scheduleNsdReregister()
+                }
             }
         }
 
@@ -1272,16 +1473,33 @@ class AgentService : Service() {
      * 기존 광고를 해제하고 새 광고를 등록하도록 마지막 요청만 전달합니다.
      */
     private fun scheduleNsdReregister() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post {
+                scheduleNsdReregister()
+            }
+            return
+        }
+
         cancelPendingNsdReregister()
 
-        if (!::nsdAdvertiser.isInitialized || statusPort <= 0) {
+        if (
+            !::nsdAdvertiser.isInitialized ||
+            statusPort <= 0 ||
+            !networkSessionTracker.hasCurrentNetwork() ||
+            AgentStatus.currentIpv4(applicationContext) == null
+        ) {
             return
         }
 
         val runnable = Runnable {
             pendingNsdReregisterRunnable = null
 
-            if (!::nsdAdvertiser.isInitialized || statusPort <= 0) {
+            if (
+                !::nsdAdvertiser.isInitialized ||
+                statusPort <= 0 ||
+                !networkSessionTracker.hasCurrentNetwork() ||
+                AgentStatus.currentIpv4(applicationContext) == null
+            ) {
                 return@Runnable
             }
 
@@ -1342,6 +1560,13 @@ class AgentService : Service() {
     override fun onDestroy() {
         cancelPendingRecovery()
         cancelPendingNsdReregister()
+        synchronized(httpStartLock) {
+            serviceActive = false
+            httpStartJob?.cancel()
+            httpStartJob = null
+            AgentManagementState.markHttpStopped()
+        }
+        AgentManagementState.markNetworkUnavailable()
 
         try {
             if (::httpServer.isInitialized) httpServer.stop()

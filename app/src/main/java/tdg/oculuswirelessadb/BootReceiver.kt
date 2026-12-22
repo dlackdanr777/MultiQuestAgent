@@ -4,6 +4,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
+import android.os.UserManager
+import android.provider.Settings
 import android.util.Log
 import tdg.oculuswirelessadb.agent.AgentNameStore
 import tdg.oculuswirelessadb.agent.AgentService
@@ -18,7 +20,12 @@ class BootReceiver : BroadcastReceiver() {
         private const val TAG = "OW-BootReceiver"
 
         private const val PREFS = "mq_boot_receiver"
+        private const val DEVICE_PROTECTED_PREFS =
+            "mq_boot_receiver_device_protected"
         private const val KEY_LAST_BOOT_EPOCH = "last_boot_epoch"
+        private const val KEY_LAST_BOOT_COUNT = "last_boot_count"
+        private const val KEY_PENDING_PACKAGE_REPLACED =
+            "pending_package_replaced"
         private const val BOOT_EPOCH_TOLERANCE_MS = 60_000L
 
         private const val BOOT_AUTO_CAPTURE_DELAY_MS = 7_000L
@@ -34,16 +41,43 @@ class BootReceiver : BroadcastReceiver() {
             Intent.ACTION_MY_PACKAGE_REPLACED ->
                 handlePackageReplaced(context)
 
-            Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_LOCKED_BOOT_COMPLETED ->
+                handleLockedBootCompleted()
+
+            Intent.ACTION_BOOT_COMPLETED ->
                 handleBootCompleted(context)
+
+            Intent.ACTION_USER_UNLOCKED ->
+                handleUserUnlocked(context)
 
             else -> Log.d(TAG, "Ignored action: $action")
         }
+
+    }
+
+    private fun handleLockedBootCompleted() {
+        Log.i(
+            TAG,
+            "Locked boot completed. Defer credential and network startup until BOOT_COMPLETED."
+        )
     }
 
     private fun handlePackageReplaced(context: Context) {
         Log.w(TAG, "App package replaced. Repair identity and pause capture temporarily.")
+
+        val userManager =
+            context.getSystemService(Context.USER_SERVICE) as UserManager
+        if (
+            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N &&
+            !userManager.isUserUnlocked
+        ) {
+            deferPackageReplacement(context)
+            Log.i(
+                TAG,
+                "Package replacement received before unlock. Deferred in device-protected storage."
+            )
+            return
+        }
 
         try {
             val identity = AgentNameStore.repair(context)
@@ -79,7 +113,62 @@ class BootReceiver : BroadcastReceiver() {
         }
     }
 
+    private fun handleUserUnlocked(context: Context) {
+        if (consumeDeferredPackageReplacement(context)) {
+            Log.i(TAG, "Processing deferred package replacement after unlock")
+            handlePackageReplaced(context)
+        }
+    }
+
+    private fun deferPackageReplacement(context: Context) {
+        if (
+            android.os.Build.VERSION.SDK_INT <
+            android.os.Build.VERSION_CODES.N
+        ) {
+            return
+        }
+
+        context.createDeviceProtectedStorageContext()
+            .getSharedPreferences(
+                DEVICE_PROTECTED_PREFS,
+                Context.MODE_PRIVATE
+            )
+            .edit()
+            .putBoolean(KEY_PENDING_PACKAGE_REPLACED, true)
+            .commit()
+    }
+
+    private fun consumeDeferredPackageReplacement(
+        context: Context
+    ): Boolean {
+        if (
+            android.os.Build.VERSION.SDK_INT <
+            android.os.Build.VERSION_CODES.N
+        ) {
+            return false
+        }
+
+        val prefs =
+            context.createDeviceProtectedStorageContext()
+                .getSharedPreferences(
+                    DEVICE_PROTECTED_PREFS,
+                    Context.MODE_PRIVATE
+                )
+        if (!prefs.getBoolean(KEY_PENDING_PACKAGE_REPLACED, false)) {
+            return false
+        }
+
+        prefs.edit()
+            .remove(KEY_PENDING_PACKAGE_REPLACED)
+            .commit()
+        return true
+    }
+
     private fun handleBootCompleted(context: Context) {
+        if (consumeDeferredPackageReplacement(context)) {
+            handlePackageReplaced(context)
+        }
+
         try {
             AgentNameStore.repair(context)
         } catch (e: Exception) {
@@ -88,6 +177,15 @@ class BootReceiver : BroadcastReceiver() {
 
         val bootEpoch =
             System.currentTimeMillis() - SystemClock.elapsedRealtime()
+        val bootCount = try {
+            Settings.Global.getInt(
+                context.contentResolver,
+                "boot_count",
+                -1
+            )
+        } catch (_: Exception) {
+            -1
+        }
 
         val prefs = context.getSharedPreferences(
             PREFS,
@@ -98,9 +196,18 @@ class BootReceiver : BroadcastReceiver() {
             KEY_LAST_BOOT_EPOCH,
             -1L
         )
+        val lastBootCount = prefs.getInt(
+            KEY_LAST_BOOT_COUNT,
+            -1
+        )
 
-        if (lastBootEpoch > 0L &&
-            abs(lastBootEpoch - bootEpoch) < BOOT_EPOCH_TOLERANCE_MS
+        if (!BootEventPolicy.shouldHandle(
+                lastBootEpoch,
+                bootEpoch,
+                BOOT_EPOCH_TOLERANCE_MS,
+                lastBootCount,
+                bootCount
+            )
         ) {
             Log.i(TAG, "Already handled this boot epoch. Skip duplicate boot event.")
             return
@@ -108,6 +215,7 @@ class BootReceiver : BroadcastReceiver() {
 
         prefs.edit()
             .putLong(KEY_LAST_BOOT_EPOCH, bootEpoch)
+            .putInt(KEY_LAST_BOOT_COUNT, bootCount)
             .apply()
 
         AutoCapturePauseStore.pause(
@@ -122,5 +230,22 @@ class BootReceiver : BroadcastReceiver() {
         } catch (e: Exception) {
             Log.e(TAG, "AgentService start failed on boot", e)
         }
+    }
+
+}
+
+internal object BootEventPolicy {
+    fun shouldHandle(
+        lastBootEpoch: Long,
+        bootEpoch: Long,
+        toleranceMs: Long,
+        lastBootCount: Int = -1,
+        bootCount: Int = -1
+    ): Boolean {
+        if (lastBootCount > 0 && bootCount > 0) {
+            return lastBootCount != bootCount
+        }
+        return lastBootEpoch <= 0L ||
+            abs(lastBootEpoch - bootEpoch) >= toleranceMs
     }
 }

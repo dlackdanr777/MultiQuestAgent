@@ -35,6 +35,8 @@ import androidx.core.content.ContextCompat
 import tdg.oculuswirelessadb.agent.AgentNameStore
 import tdg.oculuswirelessadb.agent.AgentOperationStore
 import tdg.oculuswirelessadb.agent.AgentService
+import tdg.oculuswirelessadb.agent.AgentManagementState
+import tdg.oculuswirelessadb.agent.AgentStatus
 import tdg.oculuswirelessadb.agent.AgentUiState
 import tdg.oculuswirelessadb.agent.AutoCapturePauseStore
 import tdg.oculuswirelessadb.agent.AppLaunchGuard
@@ -369,6 +371,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var statusTextView: TextView
     private lateinit var nameInput: EditText
+    private lateinit var retryConnectionButton: Button
     private lateinit var projectionManager: MediaProjectionManager
 
     private val handler = Handler(Looper.getMainLooper())
@@ -1181,6 +1184,14 @@ class MainActivity : AppCompatActivity() {
             }
             addView(statusTextView)
 
+            retryConnectionButton =
+                createStyledButton("연결 다시 시도") {
+                    retryManagementConnection()
+                }.apply {
+                    setTextColor(Color.parseColor("#1976D2"))
+                }
+            addView(retryConnectionButton)
+
             addView(createStyledButton("수동 시작") {
                 requestScreenCapturePermission()
             })
@@ -1293,55 +1304,101 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateStatusUI() {
         val snapshot = CaptureStateStore.snapshot()
-
-        statusTextView.text = when {
+        val management = AgentManagementState.snapshot()
+        val deviceName =
+            AgentNameStore.getDeviceName(this).ifBlank {
+                "기기"
+            }
+        val captureStatus = when {
             isWaitingForPermission ||
                     snapshot.state == CaptureStateStore.STATE_WAITING_PERMISSION -> {
-                "◐ 권한 승인 대기 중"
+                "화면 공유 승인이 필요합니다."
             }
 
-            isPermissionLaunchScheduled -> "◐ 화면공유 요청 준비 중"
-            snapshot.state == CaptureStateStore.STATE_STARTING -> "◐ 서비스 준비 중"
+            isPermissionLaunchScheduled -> "화면 공유 요청을 준비하고 있습니다."
+            snapshot.state == CaptureStateStore.STATE_STARTING -> "영상 서비스를 준비하고 있습니다."
 
             CaptureService.isServiceAlive &&
                     snapshot.state == CaptureStateStore.STATE_RUNNING -> {
                 if (snapshot.frameAgeMs > 3_000L) {
-                    "● 송출 지연 (${snapshot.frameAgeMs}ms)"
+                    "영상 송출이 지연되고 있습니다."
                 } else {
-                    "● 송출 중"
+                    "화면을 공유하고 있습니다."
                 }
             }
 
-            snapshot.state == CaptureStateStore.STATE_STOPPED -> "○ 수동 중지"
-            snapshot.state == CaptureStateStore.STATE_IDLE -> "○ 대기 중"
+            snapshot.state == CaptureStateStore.STATE_STOPPED -> "화면 공유가 중지되었습니다."
+            snapshot.state == CaptureStateStore.STATE_IDLE -> "화면 공유가 대기 중입니다."
             snapshot.state == CaptureStateStore.STATE_ERROR -> {
-                "○ 송출 오류: ${snapshot.lastErrorMessage.ifBlank { "unknown" }}"
+                "화면 공유에 문제가 있습니다."
             }
-            snapshot.state == CaptureStateStore.STATE_FROZEN -> "○ 송출 복구 중"
-            else -> "○ 송출 정지됨"
+            snapshot.state == CaptureStateStore.STATE_FROZEN -> "화면 공유를 복구하고 있습니다."
+            else -> "화면 공유가 대기 중입니다."
         }
+
+        val connectionStatus = when {
+            AgentStatus.currentIpv4(this) == null ->
+                "수업용 Wi-Fi에 연결해 주세요."
+            management.managerConnected ->
+                "선생님 PC에 연결되었습니다."
+            management.httpState == AgentManagementState.HTTP_READY ->
+                "선생님 PC의 연결을 기다리고 있습니다."
+            management.httpState == AgentManagementState.HTTP_STARTING ||
+                    management.httpState == AgentManagementState.HTTP_RETRYING ->
+                "연결을 다시 시도하고 있습니다."
+            else ->
+                "연결에 문제가 있습니다."
+        }
+
+        statusTextView.text =
+            "$deviceName\n$connectionStatus\n$captureStatus"
+        retryConnectionButton.isEnabled =
+            management.httpState != AgentManagementState.HTTP_STARTING &&
+                management.httpState != AgentManagementState.HTTP_RETRYING
 
         statusTextView.setTextColor(
             when {
-                isWaitingForPermission ||
+                management.managerConnected -> {
+                    Color.parseColor("#2E7D32")
+                }
+
+                management.httpState == AgentManagementState.HTTP_RETRYING ||
+                        management.httpState == AgentManagementState.HTTP_STARTING ||
+                        isWaitingForPermission ||
                         isPermissionLaunchScheduled ||
                         snapshot.state == CaptureStateStore.STATE_WAITING_PERMISSION ||
                         snapshot.state == CaptureStateStore.STATE_STARTING -> {
                     Color.parseColor("#F57C00")
                 }
 
-                CaptureService.isServiceAlive &&
-                        snapshot.state == CaptureStateStore.STATE_RUNNING -> {
-                    Color.parseColor("#2E7D32")
-                }
-
-                snapshot.state == CaptureStateStore.STATE_IDLE ||
-                        snapshot.state == CaptureStateStore.STATE_FROZEN -> {
-                    Color.parseColor("#F57C00")
-                }
-
                 else -> Color.RED
             }
+        )
+    }
+
+    private fun retryManagementConnection() {
+        if (!::retryConnectionButton.isInitialized) {
+            return
+        }
+
+        retryConnectionButton.isEnabled = false
+        AgentService.retryManagement(this)
+        Toast.makeText(
+            this,
+            "Wi-Fi와 연결 상태를 다시 확인합니다.",
+            Toast.LENGTH_SHORT
+        ).show()
+        handler.postDelayed(
+            {
+                if (
+                    !isFinishing &&
+                    !isDestroyed &&
+                    ::retryConnectionButton.isInitialized
+                ) {
+                    updateStatusUI()
+                }
+            },
+            1_500L
         )
     }
 
