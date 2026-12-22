@@ -35,6 +35,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import tdg.oculuswirelessadb.agent.AgentOperationStore
+import tdg.oculuswirelessadb.agent.AutoCapturePauseStore
 import tdg.oculuswirelessadb.agent.AgentStatus
 import tdg.oculuswirelessadb.agent.CaptureRecoveryDiagnostics
 import tdg.oculuswirelessadb.agent.CaptureRecoveryManager
@@ -54,6 +55,7 @@ class CaptureService : Service() {
         const val EXTRA_OPERATION_ID = "OPERATION_ID"
         const val EXTRA_START_REASON = "START_REASON"
         const val EXTRA_RECOVERY_GENERATION = "RECOVERY_GENERATION"
+        const val EXTRA_PAUSE_GENERATION = "PAUSE_GENERATION"
         const val EXTRA_STREAM_GENERATION = "STREAM_GENERATION"
 
         private const val TAG = "MQ-Capture"
@@ -97,7 +99,9 @@ class CaptureService : Service() {
             data: Intent,
             operationId: String = "",
             reason: String = "",
-            recoveryGeneration: Long = 0L
+            recoveryGeneration: Long = 0L,
+            expectedPauseGeneration: Long =
+                AutoCapturePauseStore.mutationGeneration()
         ) {
             val intent = Intent(context, CaptureService::class.java).apply {
                 action = ACTION_START
@@ -106,6 +110,10 @@ class CaptureService : Service() {
                 putExtra(EXTRA_OPERATION_ID, operationId)
                 putExtra(EXTRA_START_REASON, reason)
                 putExtra(EXTRA_RECOVERY_GENERATION, recoveryGeneration)
+                putExtra(
+                    EXTRA_PAUSE_GENERATION,
+                    expectedPauseGeneration
+                )
             }
 
             ContextCompat.startForegroundService(context, intent)
@@ -307,7 +315,34 @@ class CaptureService : Service() {
             val startReason = intent.getStringExtra(EXTRA_START_REASON).orEmpty()
             val recoveryGeneration =
                 intent.getLongExtra(EXTRA_RECOVERY_GENERATION, 0L)
+            val expectedPauseGeneration =
+                intent.getLongExtra(
+                    EXTRA_PAUSE_GENERATION,
+                    AutoCapturePauseStore.mutationGeneration()
+                )
             val state = CaptureStateStore.state
+
+            if (
+                !AutoCapturePauseStore
+                    .isMutationCurrent(expectedPauseGeneration) ||
+                AutoCapturePauseStore
+                    .isExplicitlyStopped(applicationContext)
+            ) {
+                if (operationId.isNotBlank()) {
+                    AgentOperationStore.cancel(
+                        operationId,
+                        "capture_stop_generation_changed"
+                    )
+                }
+                if (recoveryGeneration > 0L) {
+                    CaptureRecoveryManager.cancel(
+                        operationId,
+                        recoveryGeneration
+                    )
+                }
+                stopSelf()
+                return START_NOT_STICKY
+            }
 
             if (
                 !isStopping &&

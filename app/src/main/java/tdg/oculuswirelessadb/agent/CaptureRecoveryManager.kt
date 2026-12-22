@@ -41,6 +41,10 @@ internal object CaptureRecoveryManager {
         return state.cancel(operationId, recoveryGeneration)
     }
 
+    fun cancelActive(): RecoveryEndResult? {
+        return state.cancelActive()
+    }
+
     fun fail(
         operationId: String,
         recoveryGeneration: Long

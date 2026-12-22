@@ -197,7 +197,7 @@ class SimpleStatusHttpServer(
                     ?.toIntOrNull()
                     ?: 0
 
-                if (
+                val isManagerStatusRequest =
                     AgentManagerRequestPolicy.isManagerStatusRequest(
                         method,
                         path,
@@ -207,9 +207,9 @@ class SimpleStatusHttpServer(
                                 .lowercase(Locale.US)
                         ]
                     )
-                ) {
-                    AgentManagementState.markManagerRequest()
-                }
+                val networkRevision =
+                    AgentManagementState
+                        .currentNetworkRevision()
 
                 if (contentLength < 0 || contentLength > MAX_BODY_BYTES) {
                     writeJsonResponse(
@@ -246,6 +246,13 @@ class SimpleStatusHttpServer(
                     path = path,
                     body = body
                 )
+                if (isManagerStatusRequest) {
+                    AgentManagementState.markManagerRequest(
+                        expectedNetworkRevision = networkRevision,
+                        elapsedRealtimeMs =
+                            SystemClock.elapsedRealtime()
+                    )
+                }
             } catch (e: HeaderTooLargeException) {
                 try {
                     writeJsonResponse(

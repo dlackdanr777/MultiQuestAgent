@@ -58,6 +58,32 @@ internal class AgentNetworkSessionTracker<T : Any> {
         }
     }
 
+    fun currentNetwork(): T? {
+        synchronized(lock) {
+            return activeNetwork
+        }
+    }
+
+    fun availableNetworks(): List<T> {
+        synchronized(lock) {
+            return availableNetworks.toList()
+        }
+    }
+
+    fun promote(network: T): Boolean {
+        synchronized(lock) {
+            if (
+                !availableNetworks.contains(network) ||
+                activeNetwork == network
+            ) {
+                return false
+            }
+            activeNetwork = network
+            generation++
+            return true
+        }
+    }
+
     fun hasCurrentNetwork(): Boolean {
         synchronized(lock) {
             return activeNetwork != null

@@ -262,6 +262,25 @@ class CaptureRecoveryStateTest {
         )
     }
 
+    @Test
+    fun `manual stop cancels active explicit recovery`() {
+        val state = CaptureRecoveryState()
+        val pending = state.begin(
+            operationId = "explicit-before-stop",
+            trigger = "HTTP_RESTART_CAPTURE",
+            explicit = true,
+            nowElapsedMs = 1_000L
+        ).session!!
+
+        val cancelled = state.cancelActive()
+
+        assertEquals(
+            pending.operationId,
+            cancelled?.session?.operationId
+        )
+        assertNull(state.snapshot(1_001L).activeSession)
+    }
+
     private fun failAutomatic(
         state: CaptureRecoveryState,
         operationId: String,

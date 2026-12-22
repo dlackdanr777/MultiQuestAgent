@@ -56,6 +56,7 @@ class AgentNsdAdvertiser(context: Context) {
 
     private var retryDelayMs = INITIAL_RETRY_MS
     private var retryRunnable: Runnable? = null
+    private var retryAttempt = 0
 
     /**
      * 광고 등록 또는 재등록을 요청합니다.
@@ -82,6 +83,7 @@ class AgentNsdAdvertiser(context: Context) {
 
             cancelRetry()
             retryDelayMs = INITIAL_RETRY_MS
+            retryAttempt = 0
 
             reconcile()
         }
@@ -99,6 +101,7 @@ class AgentNsdAdvertiser(context: Context) {
 
             cancelRetry()
             retryDelayMs = INITIAL_RETRY_MS
+            retryAttempt = 0
 
             reconcile()
         }
@@ -177,6 +180,7 @@ class AgentNsdAdvertiser(context: Context) {
 
                     state = State.REGISTERED
                     retryDelayMs = INITIAL_RETRY_MS
+                    retryAttempt = 0
 
                     Log.i(
                         TAG,
@@ -324,7 +328,17 @@ class AgentNsdAdvertiser(context: Context) {
         if (desiredRequest == null && state == State.IDLE) {
             return
         }
+        if (!AgentNsdRetryPolicy.canRetry(retryAttempt)) {
+            retryRunnable = null
+            Log.e(
+                TAG,
+                "Retry budget exhausted: state=$state " +
+                    "attempts=$retryAttempt"
+            )
+            return
+        }
 
+        retryAttempt++
         val delayMs = retryDelayMs
 
         retryDelayMs =

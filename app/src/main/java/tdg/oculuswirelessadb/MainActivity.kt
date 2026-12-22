@@ -38,6 +38,7 @@ import tdg.oculuswirelessadb.agent.AgentService
 import tdg.oculuswirelessadb.agent.AgentManagementState
 import tdg.oculuswirelessadb.agent.AgentStatus
 import tdg.oculuswirelessadb.agent.AgentUiState
+import tdg.oculuswirelessadb.agent.AutoCapturePausePolicy
 import tdg.oculuswirelessadb.agent.AutoCapturePauseStore
 import tdg.oculuswirelessadb.agent.AppLaunchGuard
 import tdg.oculuswirelessadb.agent.KeepAliveController
@@ -89,6 +90,7 @@ class MainActivity : AppCompatActivity() {
                         } else {
                             activity.finish()
                         }
+
                         activity.overridePendingTransition(0, 0)
                     }
                 } catch (_: Exception) {
@@ -97,8 +99,22 @@ class MainActivity : AppCompatActivity() {
                         currentRef = null
                     }
                 }
+
             }
 
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                action.run()
+            } else {
+                companionHandler.post(action)
+            }
+        }
+
+        fun cancelPendingCaptureWork(reason: String) {
+            val action = Runnable {
+                currentRef
+                    ?.get()
+                    ?.cancelPendingCapturePermissionRequest(reason)
+            }
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 action.run()
             } else {
@@ -386,6 +402,7 @@ class MainActivity : AppCompatActivity() {
     private var lastRequestAtElapsedMs = 0L
     private var suppressAutoStartUntilElapsedMs = 0L
     private var activeOperationId: String = ""
+    private var activeCapturePauseGeneration: Long = 0L
 
     private val permissionTimeoutRunnable = Runnable {
         if (!isWaitingForPermission || isUiHideInProgress) {
@@ -438,8 +455,7 @@ class MainActivity : AppCompatActivity() {
         // 종료 명령에서 표시했던 검은 차단 화면을 Agent 직접 오픈 시 해제합니다.
         IdleShieldActivity.finishCurrent()
 
-        // Agent 앱을 직접 열면 수동/무기한 중지를 해제하고 자동 송출을 시작합니다.
-        AutoCapturePauseStore.resume(this)
+        resumeCaptureForExplicitIntent()
 
         window.setBackgroundDrawableResource(android.R.color.transparent)
         window.setDimAmount(0.0f)
@@ -486,7 +502,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         IdleShieldActivity.finishCurrent()
-        AutoCapturePauseStore.resume(this)
+        resumeCaptureForExplicitIntent()
 
         consumeSuppressAutoStartFlag()
 
@@ -519,7 +535,7 @@ class MainActivity : AppCompatActivity() {
         AgentService.start(this)
         KeepAliveController.acquire(this)
         IdleShieldActivity.finishCurrent()
-        AutoCapturePauseStore.resume(this)
+        resumeCaptureForExplicitIntent()
 
         consumeSuppressAutoStartFlag()
         scheduleAutoStartCheck("onResume", AUTO_CAPTURE_DELAY_MS)
@@ -585,6 +601,24 @@ class MainActivity : AppCompatActivity() {
         return intent?.getBooleanExtra("requestCapture", false) == true
     }
 
+    private fun consumeAutoCaptureRequest(): Boolean {
+        if (!shouldAutoCaptureRequest()) {
+            return false
+        }
+        intent?.removeExtra("requestCapture")
+        return true
+    }
+
+    private fun resumeCaptureForExplicitIntent() {
+        if (
+            AutoCapturePausePolicy.shouldResumeForLifecycle(
+                shouldAutoCaptureRequest()
+            )
+        ) {
+            AutoCapturePauseStore.resume(this)
+        }
+    }
+
     private fun setupShowOnLockScreen() {
         if (!isScreenInteractive()) return
 
@@ -612,6 +646,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        val isAutoRequest = consumeAutoCaptureRequest()
         if (isUiHideInProgress || notificationPermissionRequestInFlight) return
         if (!isScreenInteractive()) return
 
@@ -619,7 +654,6 @@ class MainActivity : AppCompatActivity() {
         if (now < suppressAutoStartUntilElapsedMs) return
         if (isWaitingForPermission || isPermissionLaunchScheduled) return
 
-        val isAutoRequest = shouldAutoCaptureRequest()
         if (AutoCapturePauseStore.isPaused(this)) {
             if (isAutoRequest) {
                 AutoCapturePauseStore.resume(this)
@@ -734,11 +768,30 @@ class MainActivity : AppCompatActivity() {
                     "Scheduled capture permission cancelled by launch guard. " +
                             "reason=$reason package=${AppLaunchGuard.packageName()}"
                 )
+                cancelPendingCapturePermissionRequest(
+                    "scheduled_capture_launch_guard"
+                )
+                return@Runnable
+            }
+
+            if (AutoCapturePauseStore.isPausedIndefinitely(this)) {
+                Log.i(
+                    TAG,
+                    "Scheduled capture permission cancelled by explicit stop. " +
+                        "reason=$reason"
+                )
+                cancelPendingCapturePermissionRequest(
+                    "scheduled_capture_manual_stop"
+                )
                 return@Runnable
             }
 
             if (!isUiHideInProgress) {
                 requestScreenCapturePermissionInternal(reason)
+            } else {
+                cancelPendingCapturePermissionRequest(
+                    "scheduled_capture_ui_hidden"
+                )
             }
         }
         pendingCapturePermissionRunnable = runnable
@@ -773,6 +826,7 @@ class MainActivity : AppCompatActivity() {
             AgentOperationStore.cancel(activeOperationId, reason)
         }
         activeOperationId = ""
+        activeCapturePauseGeneration = 0L
     }
 
     private fun requestScreenCapturePermissionInternal(reason: String) {
@@ -784,8 +838,19 @@ class MainActivity : AppCompatActivity() {
             )
             return
         }
+        if (AutoCapturePauseStore.isPausedIndefinitely(this)) {
+            cancelPendingCapturePermissionRequest(
+                "capture_permission_manual_stop"
+            )
+            return
+        }
 
-        if (isUiHideInProgress || !isScreenInteractive()) return
+        if (isUiHideInProgress || !isScreenInteractive()) {
+            cancelPendingCapturePermissionRequest(
+                "capture_permission_not_interactive"
+            )
+            return
+        }
         if (isWaitingForPermission) return
 
         val snapshot = CaptureStateStore.snapshot()
@@ -800,8 +865,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         try {
-            AutoCapturePauseStore.resume(this)
-
             if (activeOperationId.isBlank()) {
                 activeOperationId = AgentOperationStore.begin(
                     type = AgentOperationStore.TYPE_CAPTURE_START,
@@ -811,6 +874,8 @@ class MainActivity : AppCompatActivity() {
 
             isWaitingForPermission = true
             lastRequestAtElapsedMs = SystemClock.elapsedRealtime()
+            activeCapturePauseGeneration =
+                AutoCapturePauseStore.mutationGeneration()
 
             CaptureStateStore.markWaitingPermission(activeOperationId)
             AgentOperationStore.markWaitingPermission(
@@ -894,6 +959,20 @@ class MainActivity : AppCompatActivity() {
                 return
             }
 
+            if (
+                AutoCapturePauseStore.isExplicitlyStopped(this) ||
+                !AutoCapturePauseStore.isMutationCurrent(
+                    activeCapturePauseGeneration
+                )
+            ) {
+                AgentOperationStore.cancel(
+                    activeOperationId,
+                    "capture_pause_changed_before_start"
+                )
+                CaptureStateStore.markStopped()
+                return
+            }
+
             CaptureStateStore.activeOperationId = activeOperationId
             AgentOperationStore.markStarting(
                 activeOperationId,
@@ -905,7 +984,9 @@ class MainActivity : AppCompatActivity() {
                 resultCode = resultCode,
                 data = data,
                 operationId = activeOperationId,
-                reason = "MainActivity"
+                reason = "MainActivity",
+                expectedPauseGeneration =
+                    activeCapturePauseGeneration
             )
 
             waitUntilCaptureRunningKeepUi(
@@ -1074,6 +1155,13 @@ class MainActivity : AppCompatActivity() {
         AutoCapturePauseStore.pauseIndefinitely(
             context = this,
             reason = "MANUAL_STOP"
+        )
+        cancelPendingCapturePermissionRequest(
+            "manual_stop"
+        )
+        AgentService.cancelCaptureRecovery(
+            this,
+            "MANUAL_STOP"
         )
         CapturePermissionActivity.finishCurrentForUiDisable()
         CaptureService.stop(this)
@@ -1485,6 +1573,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        cancelPendingCapturePermissionRequest(
+            "main_activity_destroyed"
+        )
         if (currentRef?.get() === this) {
             currentRef = null
         }

@@ -548,15 +548,6 @@ object AgentCommandHandler {
                     "package=$packageName uiGeneration=$launchUiGeneration"
         )
 
-        /*
-         * R2 회귀 롤백:
-         * 외부 앱 실행과 동시에 무기한 캡처 pause/AgentService 재시작을 만들지 않습니다.
-         * 기존 STOP이 걸어 둔 pause만 해제하고, 첫 프레임 보호는 유한 guard로만 처리합니다.
-         */
-        AutoCapturePauseStore.resume(
-            context.applicationContext
-        )
-
         LaunchFocusStabilizer.cancel(
             "superseded_by_new_launch_request"
         )
@@ -963,10 +954,6 @@ object AgentCommandHandler {
                     "ACTIVITY_LAUNCH_DISPATCH_FAILED"
             )
 
-            AutoCapturePauseStore.resume(
-                context.applicationContext
-            )
-
             clearLaunchDedupe(
                 "activity_launch_dispatch_failed"
             )
@@ -1276,6 +1263,13 @@ object AgentCommandHandler {
                 "APP_STOP_UI_DISABLED"
             )
 
+            MainActivity.cancelPendingCaptureWork(
+                "HTTP_STOP:$packageName"
+            )
+            AgentService.cancelCaptureRecovery(
+                context,
+                "HTTP_STOP:$packageName"
+            )
             hideAgentUiWithoutLaunchingActivity(
                 context,
                 "HTTP_STOP:$packageName"
@@ -1568,6 +1562,13 @@ object AgentCommandHandler {
             AutoCapturePauseStore.pauseIndefinitely(
                 context,
                 "STOP_ALL_UI_DISABLED"
+            )
+            MainActivity.cancelPendingCaptureWork(
+                "STOP_ALL"
+            )
+            AgentService.cancelCaptureRecovery(
+                context,
+                "STOP_ALL"
             )
 
             /*

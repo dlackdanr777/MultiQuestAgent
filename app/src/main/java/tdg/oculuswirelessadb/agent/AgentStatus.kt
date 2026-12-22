@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.os.Build
@@ -62,28 +63,59 @@ object AgentStatus {
 
     fun currentIpv4(context: Context): String? {
         return try {
+            AgentManagementState.currentIpv4OrNull()
+                ?.let { return it }
+
             val connectivityManager =
                 context.getSystemService(Context.CONNECTIVITY_SERVICE)
                         as ConnectivityManager
 
-            val network = connectivityManager.activeNetwork ?: return null
-            val capabilities =
-                connectivityManager.getNetworkCapabilities(network) ?: return null
+            connectivityManager.allNetworks
+                .asSequence()
+                .mapNotNull { network ->
+                    currentIpv4(context, network)
+                }
+                .firstOrNull()
+        } catch (e: Exception) {
+            Log.e(TAG, "currentIpv4 failed", e)
+            null
+        }
+    }
 
-            if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+    fun currentIpv4(
+        context: Context,
+        network: Network
+    ): String? {
+        return try {
+            val connectivityManager =
+                context.getSystemService(Context.CONNECTIVITY_SERVICE)
+                    as ConnectivityManager
+            val capabilities =
+                connectivityManager.getNetworkCapabilities(network)
+                    ?: return null
+            if (
+                !capabilities.hasTransport(
+                    NetworkCapabilities.TRANSPORT_WIFI
+                )
+            ) {
                 return null
             }
 
             val linkProperties =
-                connectivityManager.getLinkProperties(network) ?: return null
+                connectivityManager.getLinkProperties(network)
+                    ?: return null
 
             linkProperties.linkAddresses
                 .map { it.address }
                 .filterIsInstance<Inet4Address>()
-                .firstOrNull { !it.isLoopbackAddress }
+                .firstOrNull {
+                    !it.isLoopbackAddress &&
+                        !it.isLinkLocalAddress &&
+                        !it.isAnyLocalAddress
+                }
                 ?.hostAddress
         } catch (e: Exception) {
-            Log.e(TAG, "currentIpv4 failed", e)
+            Log.e(TAG, "currentIpv4(network) failed", e)
             null
         }
     }
@@ -114,9 +146,14 @@ object AgentStatus {
         val power = powerSnapshot(appContext)
         val management = AgentManagementState.snapshot()
 
-        val rtspUrl = capture.rtspUrl.ifBlank {
-            "rtsp://$ip:$rtspPort/live/${capture.streamGeneration}"
-        }
+        val rtspUrl =
+            AgentRtspEndpointPolicy.currentUrl(
+                ipv4 = ip,
+                rtspPort = rtspPort,
+                streamGeneration =
+                    capture.streamGeneration,
+                storedUrl = capture.rtspUrl
+            )
 
         val temperatureC = if (battery.temperatureTenthsC >= 0) {
             battery.temperatureTenthsC / 10.0
@@ -163,6 +200,7 @@ object AgentStatus {
             .put("managementServerRetryCount", management.retryCount)
             .put("managementServerError", management.lastError)
             .put("managementNetworkAvailable", management.networkAvailable)
+            .put("managementIpv4", management.currentIpv4)
             .put("managerConnected", management.managerConnected)
             .put(
                 "lastManagerRequestAtElapsedMs",
@@ -402,5 +440,23 @@ object AgentStatus {
         } catch (_: Exception) {
             "UNKNOWN"
         }
+    }
+}
+
+internal object AgentRtspEndpointPolicy {
+    fun currentUrl(
+        ipv4: String,
+        rtspPort: Int,
+        streamGeneration: Int,
+        storedUrl: String
+    ): String {
+        if (
+            ipv4.isBlank() ||
+            ipv4 == "0.0.0.0"
+        ) {
+            return storedUrl
+        }
+        return "rtsp://$ipv4:$rtspPort/live/" +
+            streamGeneration
     }
 }

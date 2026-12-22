@@ -13,7 +13,7 @@ class AgentManagementStateTest {
 
     @Test
     fun `manager request expires without periodic evidence`() {
-        AgentManagementState.markNetworkAvailable()
+        AgentManagementState.markNetworkAvailable("10.0.2.15")
         AgentManagementState.markHttpReady(18080)
         AgentManagementState.markManagerRequest(10_000L)
 
@@ -29,7 +29,7 @@ class AgentManagementStateTest {
 
     @Test
     fun `http readiness alone is not manager connection`() {
-        AgentManagementState.markNetworkAvailable()
+        AgentManagementState.markNetworkAvailable("10.0.2.15")
         AgentManagementState.markHttpReady(18080)
 
         assertFalse(AgentManagementState.isManagerConnectedAt(20_000L))
@@ -37,26 +37,55 @@ class AgentManagementStateTest {
 
     @Test
     fun `network or server invalidation clears manager evidence`() {
-        AgentManagementState.markNetworkAvailable()
+        AgentManagementState.markNetworkAvailable("10.0.2.15")
         AgentManagementState.markHttpReady(18080)
         AgentManagementState.markManagerRequest(10_000L)
         AgentManagementState.markNetworkUnavailable()
 
         assertFalse(AgentManagementState.isManagerConnectedAt(10_001L))
 
-        AgentManagementState.markNetworkAvailable()
+        AgentManagementState.markNetworkAvailable("10.0.2.15")
         AgentManagementState.markHttpStopped()
         assertFalse(AgentManagementState.isManagerConnectedAt(10_001L))
     }
 
     @Test
     fun `network session transition invalidates manager evidence`() {
-        AgentManagementState.markNetworkAvailable()
+        AgentManagementState.markNetworkAvailable("10.0.2.15")
         AgentManagementState.markHttpReady(18080)
         AgentManagementState.markManagerRequest(10_000L)
-        AgentManagementState.markNetworkAvailable()
+        AgentManagementState.markNetworkAvailable("10.0.2.16")
 
         assertFalse(AgentManagementState.isManagerConnectedAt(10_001L))
+    }
+
+    @Test
+    fun `request from old network revision cannot mark current network connected`() {
+        AgentManagementState.markNetworkAvailable("10.0.2.15")
+        AgentManagementState.markHttpReady(18080)
+        val oldRevision =
+            AgentManagementState.currentNetworkRevision()
+        AgentManagementState.markNetworkSessionChanged("10.0.2.16")
+
+        assertFalse(
+            AgentManagementState.markManagerRequest(
+                expectedNetworkRevision = oldRevision,
+                elapsedRealtimeMs = 10_000L
+            )
+        )
+        assertFalse(
+            AgentManagementState.isManagerConnectedAt(10_001L)
+        )
+    }
+
+    @Test
+    fun `duplicate callback for same IPv4 preserves manager evidence`() {
+        AgentManagementState.markNetworkAvailable("10.0.2.15")
+        AgentManagementState.markHttpReady(18080)
+        AgentManagementState.markManagerRequest(10_000L)
+        AgentManagementState.markNetworkAvailable("10.0.2.15")
+
+        assertTrue(AgentManagementState.isManagerConnectedAt(20_000L))
     }
 
     @Test
@@ -81,6 +110,20 @@ class AgentManagementStateTest {
                 "/status",
                 AgentManagementState.MANAGER_REQUEST_VALUE
             )
+        )
+    }
+
+    @Test
+    fun `RTSP URL follows current IPv4 without restarting capture`() {
+        assertTrue(
+            AgentRtspEndpointPolicy.currentUrl(
+                ipv4 = "10.0.2.16",
+                rtspPort = 8554,
+                streamGeneration = 7,
+                storedUrl =
+                    "rtsp://10.0.2.15:8554/live/7"
+            ) ==
+                "rtsp://10.0.2.16:8554/live/7"
         )
     }
 }

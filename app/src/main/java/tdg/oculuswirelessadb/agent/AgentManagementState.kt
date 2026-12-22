@@ -19,6 +19,7 @@ internal object AgentManagementState {
         val retryCount: Int,
         val lastError: String,
         val networkAvailable: Boolean,
+        val currentIpv4: String,
         val managerConnected: Boolean,
         val lastManagerRequestAtElapsedMs: Long
     )
@@ -37,6 +38,10 @@ internal object AgentManagementState {
 
     @Volatile
     private var networkAvailable = false
+    @Volatile
+    private var currentIpv4 = ""
+    @Volatile
+    private var networkRevision = 0L
 
     @Volatile
     private var lastManagerRequestAtElapsedMs = 0L
@@ -79,20 +84,73 @@ internal object AgentManagementState {
         lastManagerRequestAtElapsedMs = 0L
     }
 
-    fun markNetworkAvailable() {
+    @Synchronized
+    fun markNetworkAvailable(ipv4: String): Boolean {
+        val normalized = ipv4.trim()
+        if (normalized.isBlank()) {
+            markNetworkUnavailable()
+            return true
+        }
+        val changed =
+            !networkAvailable ||
+                currentIpv4 != normalized
+        val activeIpv4Changed = currentIpv4 != normalized
         networkAvailable = true
-        lastManagerRequestAtElapsedMs = 0L
+        currentIpv4 = normalized
+        if (activeIpv4Changed || changed) {
+            networkRevision++
+            lastManagerRequestAtElapsedMs = 0L
+        }
+        return changed
     }
 
+    @Synchronized
+    fun markNetworkSessionChanged(ipv4: String): Boolean {
+        val normalized = ipv4.trim()
+        if (normalized.isBlank()) {
+            markNetworkUnavailable()
+            return true
+        }
+        networkAvailable = true
+        currentIpv4 = normalized
+        networkRevision++
+        lastManagerRequestAtElapsedMs = 0L
+        return true
+    }
+
+    @Synchronized
     fun markNetworkUnavailable() {
+        if (networkAvailable || currentIpv4.isNotBlank()) {
+            networkRevision++
+        }
         networkAvailable = false
+        currentIpv4 = ""
         lastManagerRequestAtElapsedMs = 0L
     }
 
+    fun currentIpv4OrNull(): String? =
+        currentIpv4.takeIf { it.isNotBlank() }
+
+    @Synchronized
+    fun currentNetworkRevision(): Long = networkRevision
+
+    @Synchronized
     fun markManagerRequest(
         elapsedRealtimeMs: Long = SystemClock.elapsedRealtime()
     ) {
         lastManagerRequestAtElapsedMs = elapsedRealtimeMs
+    }
+
+    @Synchronized
+    fun markManagerRequest(
+        expectedNetworkRevision: Long,
+        elapsedRealtimeMs: Long
+    ): Boolean {
+        if (networkRevision != expectedNetworkRevision) {
+            return false
+        }
+        markManagerRequest(elapsedRealtimeMs)
+        return true
     }
 
     fun isManagerConnectedAt(elapsedRealtimeMs: Long): Boolean {
@@ -113,6 +171,7 @@ internal object AgentManagementState {
             retryCount = retryCount,
             lastError = lastError,
             networkAvailable = networkAvailable,
+            currentIpv4 = currentIpv4,
             managerConnected = isManagerConnectedAt(elapsedRealtimeMs),
             lastManagerRequestAtElapsedMs = lastManagerRequestAtElapsedMs
         )
@@ -124,6 +183,8 @@ internal object AgentManagementState {
         retryCount = 0
         lastError = ""
         networkAvailable = false
+        currentIpv4 = ""
+        networkRevision = 0L
         lastManagerRequestAtElapsedMs = 0L
     }
 }

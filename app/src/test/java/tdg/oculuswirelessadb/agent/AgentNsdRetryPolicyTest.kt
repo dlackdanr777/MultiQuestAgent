@@ -24,4 +24,20 @@ class AgentNsdRetryPolicyTest {
             AgentNsdRetryPolicy.nextDelayMs(0L)
         )
     }
+
+    @Test
+    fun `retry budget is finite`() {
+        assertEquals(
+            true,
+            AgentNsdRetryPolicy.canRetry(
+                AgentNsdRetryPolicy.MAX_RETRY_ATTEMPTS - 1
+            )
+        )
+        assertEquals(
+            false,
+            AgentNsdRetryPolicy.canRetry(
+                AgentNsdRetryPolicy.MAX_RETRY_ATTEMPTS
+            )
+        )
+    }
 }

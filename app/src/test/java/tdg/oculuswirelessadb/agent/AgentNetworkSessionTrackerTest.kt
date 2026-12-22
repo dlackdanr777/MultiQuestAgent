@@ -36,4 +36,18 @@ class AgentNetworkSessionTrackerTest {
         assertTrue(tracker.onLost("wifi-b"))
         assertTrue(tracker.isCurrent("wifi-a"))
     }
+
+    @Test
+    fun `network without IPv4 can be demoted to usable fallback`() {
+        val tracker = AgentNetworkSessionTracker<String>()
+        tracker.onAvailable("wifi-a")
+        tracker.onAvailable("wifi-b")
+
+        assertTrue(tracker.promote("wifi-a"))
+        assertTrue(tracker.isCurrent("wifi-a"))
+        assertEquals(
+            listOf("wifi-a", "wifi-b"),
+            tracker.availableNetworks()
+        )
+    }
 }

@@ -3,6 +3,7 @@ package tdg.oculuswirelessadb.agent
 import android.content.Context
 import android.util.Log
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
 
 object AutoCapturePauseStore {
 
@@ -11,7 +12,9 @@ object AutoCapturePauseStore {
 
     private const val KEY_PAUSE_UNTIL = "pauseUntilMs"
     private const val KEY_REASON = "reason"
+    private val captureMutationGeneration = AtomicLong(0L)
 
+    @Synchronized
     fun pause(
         context: Context,
         durationMs: Long,
@@ -23,24 +26,47 @@ object AutoCapturePauseStore {
         }
 
         val now = System.currentTimeMillis()
-        val until =
+        val requestedUntilMs =
             if (now > Long.MAX_VALUE - durationMs) {
                 Long.MAX_VALUE
             } else {
                 now + durationMs
             }
 
-        context.applicationContext
-            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val prefs =
+            context.applicationContext
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val currentUntilMs =
+            prefs.getLong(KEY_PAUSE_UNTIL, 0L)
+        val activeCurrentUntilMs =
+            if (
+                currentUntilMs == Long.MAX_VALUE ||
+                currentUntilMs > now
+            ) {
+                currentUntilMs
+            } else {
+                0L
+            }
+        val pauseUntilMs =
+            AutoCapturePausePolicy.mergePauseUntil(
+                activeCurrentUntilMs,
+                requestedUntilMs
+            )
+        val editor = prefs
             .edit()
-            .putLong(KEY_PAUSE_UNTIL, until)
-            .putString(KEY_REASON, reason)
-            .apply()
+            .putLong(KEY_PAUSE_UNTIL, pauseUntilMs)
+        if (pauseUntilMs == requestedUntilMs &&
+            activeCurrentUntilMs != Long.MAX_VALUE
+        ) {
+            editor.putString(KEY_REASON, reason)
+        }
+        editor.apply()
+        captureMutationGeneration.incrementAndGet()
 
         Log.w(
             TAG,
             "Auto capture paused. " +
-                    "reason=$reason until=$until durationMs=$durationMs"
+                    "reason=$reason until=$pauseUntilMs durationMs=$durationMs"
         )
     }
 
@@ -48,6 +74,7 @@ object AutoCapturePauseStore {
      * 앱 종료 후 AgentService가 권한 UI를 자동으로 다시 띄우지 않게 합니다.
      * 다음 StoryWing 실행 또는 Agent MainActivity 직접 오픈 시 resume() 됩니다.
      */
+    @Synchronized
     fun pauseIndefinitely(
         context: Context,
         reason: String
@@ -58,6 +85,7 @@ object AutoCapturePauseStore {
             .putLong(KEY_PAUSE_UNTIL, Long.MAX_VALUE)
             .putString(KEY_REASON, reason)
             .apply()
+        captureMutationGeneration.incrementAndGet()
 
         Log.w(
             TAG,
@@ -65,6 +93,7 @@ object AutoCapturePauseStore {
         )
     }
 
+    @Synchronized
     fun resume(context: Context) {
         context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -73,6 +102,7 @@ object AutoCapturePauseStore {
             .remove(KEY_REASON)
             .apply()
 
+        captureMutationGeneration.incrementAndGet()
         Log.i(TAG, "Auto capture resumed")
     }
 
@@ -85,6 +115,23 @@ object AutoCapturePauseStore {
     fun isPausedIndefinitely(context: Context): Boolean {
         return pauseUntilMs(context) == Long.MAX_VALUE
     }
+
+    fun isExplicitlyStopped(context: Context): Boolean {
+        if (!isPausedIndefinitely(context)) {
+            return false
+        }
+        val reason = reason(context).uppercase()
+        return reason.contains("MANUAL_STOP") ||
+            reason.contains("APP_STOP") ||
+            reason.contains("STOP_ALL") ||
+            reason.contains("UI_DISABLED")
+    }
+
+    fun mutationGeneration(): Long =
+        captureMutationGeneration.get()
+
+    fun isMutationCurrent(expectedGeneration: Long): Boolean =
+        captureMutationGeneration.get() == expectedGeneration
 
     fun pauseUntilMs(context: Context): Long {
         return context.applicationContext
@@ -122,4 +169,20 @@ object AutoCapturePauseStore {
             .put("pauseUntilMs", until)
             .put("remainingMs", remainingMs(context))
     }
+}
+
+internal object AutoCapturePausePolicy {
+    fun mergePauseUntil(
+        currentPauseUntilMs: Long,
+        requestedPauseUntilMs: Long
+    ): Long {
+        return maxOf(
+            currentPauseUntilMs,
+            requestedPauseUntilMs
+        )
+    }
+
+    fun shouldResumeForLifecycle(
+        hasExplicitCaptureRequest: Boolean
+    ): Boolean = hasExplicitCaptureRequest
 }

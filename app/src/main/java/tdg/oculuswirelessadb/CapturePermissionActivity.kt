@@ -39,6 +39,7 @@ class CapturePermissionActivity : AppCompatActivity() {
         private const val EXTRA_OPERATION_ID = "captureOperationId"
         private const val EXTRA_RECOVERY_GENERATION = "captureRecoveryGeneration"
         private const val EXTRA_EXPLICIT = "captureExplicit"
+        private const val EXTRA_PAUSE_GENERATION = "capturePauseGeneration"
 
         private const val REQUEST_DELAY_MS = 250L
         private const val PERMISSION_RESULT_TIMEOUT_MS = 30_000L
@@ -107,7 +108,8 @@ class CapturePermissionActivity : AppCompatActivity() {
             reason: String,
             operationId: String = "",
             recoveryGeneration: Long = 0L,
-            explicit: Boolean = false
+            explicit: Boolean = false,
+            pauseGeneration: Long = 0L
         ): Intent {
             return Intent(context, CapturePermissionActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -120,6 +122,7 @@ class CapturePermissionActivity : AppCompatActivity() {
                 putExtra(EXTRA_OPERATION_ID, operationId)
                 putExtra(EXTRA_RECOVERY_GENERATION, recoveryGeneration)
                 putExtra(EXTRA_EXPLICIT, explicit)
+                putExtra(EXTRA_PAUSE_GENERATION, pauseGeneration)
             }
         }
     }
@@ -135,6 +138,7 @@ class CapturePermissionActivity : AppCompatActivity() {
     private var operationId: String = ""
     private var recoveryGeneration: Long = 0L
     private var explicit: Boolean = false
+    private var pauseGeneration: Long = 0L
     private var flowStartedAtElapsedMs: Long = 0L
 
     private val permissionTimeoutRunnable = Runnable {
@@ -259,6 +263,10 @@ class CapturePermissionActivity : AppCompatActivity() {
             EXTRA_EXPLICIT,
             false
         )
+        val incomingPauseGeneration = intent.getLongExtra(
+            EXTRA_PAUSE_GENERATION,
+            0L
+        )
 
         if (AppLaunchGuard.isActive()) {
             Log.i(
@@ -319,7 +327,8 @@ class CapturePermissionActivity : AppCompatActivity() {
                     reason = incomingReason,
                     operationId = incomingOperationId,
                     recoveryGeneration = incomingRecoveryGeneration,
-                    explicit = incomingExplicit
+                    explicit = incomingExplicit,
+                    pauseGeneration = incomingPauseGeneration
                 )
                 finishForRecoverySupersede(operationId)
                 companionHandler.postDelayed({
@@ -340,6 +349,10 @@ class CapturePermissionActivity : AppCompatActivity() {
             0L
         )
         explicit = intent.getBooleanExtra(EXTRA_EXPLICIT, false)
+        pauseGeneration = intent.getLongExtra(
+            EXTRA_PAUSE_GENERATION,
+            0L
+        )
 
         if (!resultHandled && !finishingCaptureTask) {
             handler.postDelayed(
@@ -363,6 +376,9 @@ class CapturePermissionActivity : AppCompatActivity() {
         explicit = intent
             ?.getBooleanExtra(EXTRA_EXPLICIT, false)
             ?: false
+        pauseGeneration = intent
+            ?.getLongExtra(EXTRA_PAUSE_GENERATION, 0L)
+            ?: 0L
     }
 
     private fun isScreenInteractive(): Boolean {
@@ -502,8 +518,17 @@ class CapturePermissionActivity : AppCompatActivity() {
         }
 
         try {
-            if (explicit) {
-                AutoCapturePauseStore.resume(this)
+            if (
+                AutoCapturePauseStore.isExplicitlyStopped(this) ||
+                !AutoCapturePauseStore.isMutationCurrent(
+                    pauseGeneration
+                )
+            ) {
+                failOperationOnlyAndFinish(
+                    message = "capture_stopped_after_request",
+                    retryable = false
+                )
+                return
             }
 
             requested = true
@@ -567,6 +592,24 @@ class CapturePermissionActivity : AppCompatActivity() {
         requested = false
 
         if (resultCode == RESULT_OK && data != null) {
+            if (
+                AutoCapturePauseStore.isExplicitlyStopped(this) ||
+                !AutoCapturePauseStore.isMutationCurrent(
+                    pauseGeneration
+                )
+            ) {
+                CaptureRecoveryManager.cancel(
+                    operationId,
+                    recoveryGeneration
+                )
+                AgentOperationStore.cancel(
+                    operationId,
+                    "capture_stopped_before_permission_result"
+                )
+                finishCaptureTaskCleanly()
+                return
+            }
+
             if (operationId.isBlank()) {
                 operationId = AgentOperationStore.begin(
                     type = AgentOperationStore.TYPE_CAPTURE_START,
@@ -620,7 +663,8 @@ class CapturePermissionActivity : AppCompatActivity() {
                 data = data,
                 operationId = operationId,
                 reason = reason,
-                recoveryGeneration = recoveryGeneration
+                recoveryGeneration = recoveryGeneration,
+                expectedPauseGeneration = pauseGeneration
             )
 
             waitUntilCaptureRunningThenFinish(

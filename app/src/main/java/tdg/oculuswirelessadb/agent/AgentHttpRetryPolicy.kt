@@ -5,6 +5,7 @@ import java.net.SocketException
 internal object AgentHttpRetryPolicy {
     const val INITIAL_RETRY_MS = 1_000L
     const val MAX_RETRY_MS = 30_000L
+    const val MAX_START_ATTEMPTS = 6
     private val retryDelaysMs =
         longArrayOf(
             INITIAL_RETRY_MS,
@@ -40,4 +41,7 @@ internal object AgentHttpRetryPolicy {
         }
         return false
     }
+
+    fun isBudgetExhausted(failureCount: Int): Boolean =
+        failureCount >= MAX_START_ATTEMPTS
 }

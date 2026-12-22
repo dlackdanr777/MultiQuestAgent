@@ -14,6 +14,11 @@ class AgentHttpRetryPolicyTest {
         assertEquals(15_000L, AgentHttpRetryPolicy.nextDelayMs(5))
         assertEquals(30_000L, AgentHttpRetryPolicy.nextDelayMs(20))
         assertTrue(
+            AgentHttpRetryPolicy.isBudgetExhausted(
+                AgentHttpRetryPolicy.MAX_START_ATTEMPTS
+            )
+        )
+        assertTrue(
             AgentHttpRetryPolicy.isRetryable(
                 IllegalStateException("bind failed", BindException("busy"))
             )

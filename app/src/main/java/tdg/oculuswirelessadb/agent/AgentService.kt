@@ -48,6 +48,8 @@ class AgentService : Service() {
             "tdg.oculuswirelessadb.agent.REQUEST_CAPTURE_START"
         const val ACTION_REQUEST_CAPTURE_RESTART =
             "tdg.oculuswirelessadb.agent.REQUEST_CAPTURE_RESTART"
+        const val ACTION_CANCEL_CAPTURE_RECOVERY =
+            "tdg.oculuswirelessadb.agent.CANCEL_CAPTURE_RECOVERY"
         const val ACTION_RETRY_MANAGEMENT =
             "tdg.oculuswirelessadb.agent.RETRY_MANAGEMENT"
 
@@ -128,6 +130,17 @@ class AgentService : Service() {
                 operationType = AgentOperationStore.TYPE_CAPTURE_RESTART,
                 reason = reason
             )
+        }
+
+        fun cancelCaptureRecovery(
+            context: Context,
+            reason: String
+        ) {
+            val intent = Intent(context, AgentService::class.java).apply {
+                action = ACTION_CANCEL_CAPTURE_RECOVERY
+                putExtra(EXTRA_REASON, reason)
+            }
+            context.startService(intent)
         }
 
         private fun enqueueCaptureRequest(
@@ -324,6 +337,32 @@ class AgentService : Service() {
                 )
             }
 
+            ACTION_CANCEL_CAPTURE_RECOVERY -> {
+                val pendingOperationId =
+                    cancelPendingRecovery()
+                if (pendingOperationId.isNotBlank()) {
+                    AgentOperationStore.cancel(
+                        pendingOperationId,
+                        "explicit_capture_stop"
+                    )
+                }
+                CapturePermissionActivity
+                    .finishCurrentForUiDisable()
+                CaptureRecoveryManager.cancelActive()?.let { result ->
+                    AgentOperationStore.cancel(
+                        result.session.operationId,
+                        "explicit_capture_stop"
+                    )
+                }
+                CaptureService.stop(applicationContext)
+                CaptureStateStore.markStopped()
+                Log.i(
+                    TAG,
+                    "Capture recovery cancelled by explicit stop. " +
+                        "reason=${intent.getStringExtra(EXTRA_REASON).orEmpty()}"
+                )
+            }
+
             ACTION_RETRY_MANAGEMENT -> {
                 requestHttpServerStart("MANUAL_RETRY")
                 scheduleNsdReregister()
@@ -331,6 +370,7 @@ class AgentService : Service() {
 
             else -> {
                 KeepAliveController.acquire(applicationContext)
+                requestHttpServerStart("ON_START_COMMAND")
 
                 if (!isCaptureHealthy()) {
                     scheduleRecovery(
@@ -406,7 +446,12 @@ class AgentService : Service() {
                     e
                 )
 
-                if (!AgentHttpRetryPolicy.isRetryable(e)) {
+                if (
+                    !AgentHttpRetryPolicy.isRetryable(e) ||
+                    AgentHttpRetryPolicy.isBudgetExhausted(
+                        failureCount
+                    )
+                ) {
                     if (!publishHttpPermanentFailure(e)) {
                         return
                     }
@@ -697,6 +742,8 @@ class AgentService : Service() {
             )
         val dueAt = SystemClock.elapsedRealtime() + totalDelay
         val token: Long
+        val pauseGeneration =
+            AutoCapturePauseStore.mutationGeneration()
 
         synchronized(scheduleLock) {
             val currentActive = pendingRecoveryJob?.isActive == true
@@ -753,7 +800,8 @@ class AgentService : Service() {
                         reason = reason,
                         requestedOperationId = operationId,
                         restart = restart,
-                        explicit = explicit
+                        explicit = explicit,
+                        expectedPauseGeneration = pauseGeneration
                     )
                 }
             }
@@ -769,9 +817,26 @@ class AgentService : Service() {
         reason: String,
         requestedOperationId: String,
         restart: Boolean,
-        explicit: Boolean
+        explicit: Boolean,
+        expectedPauseGeneration: Long
     ) {
         KeepAliveController.acquire(applicationContext)
+
+        if (
+            !AutoCapturePauseStore.isMutationCurrent(
+                expectedPauseGeneration
+            ) ||
+            isCaptureExplicitlyStopped()
+        ) {
+            if (requestedOperationId.isNotBlank()) {
+                AgentOperationStore.cancel(
+                    requestedOperationId,
+                    "explicit_capture_stop"
+                )
+            }
+            CaptureStateStore.markStopped()
+            return
+        }
 
         if (AutoCapturePauseStore.isPaused(applicationContext) && !explicit) {
             scheduleAfterPauseIfFinite("PAUSED_$reason")
@@ -884,6 +949,15 @@ class AgentService : Service() {
             delay(250L)
         }
 
+        if (!isRecoveryPauseGenerationCurrent(
+                expectedPauseGeneration,
+                operationId,
+                recoverySession
+            )
+        ) {
+            return
+        }
+
         CaptureRecoveryDiagnostics.record(
             context = applicationContext,
             event = "started",
@@ -928,6 +1002,19 @@ class AgentService : Service() {
             return
         }
 
+        if (isCaptureExplicitlyStopped()) {
+            CaptureRecoveryManager.cancel(
+                operationId,
+                recoverySession.recoveryGeneration
+            )
+            AgentOperationStore.cancel(
+                operationId,
+                "explicit_capture_stop_during_recovery"
+            )
+            CaptureStateStore.markStopped()
+            return
+        }
+
         if (
             CaptureService.isServiceAlive ||
             CaptureService.isCleanupInProgress ||
@@ -951,6 +1038,16 @@ class AgentService : Service() {
                 updateNotification("송출 정리 시간 초과", highPriority = true)
                 return
             }
+        }
+
+        if (!isRecoveryPauseGenerationCurrent(
+                expectedPauseGeneration,
+                operationId,
+                recoverySession
+            )
+        ) {
+            CaptureStateStore.markStopped()
+            return
         }
 
         val powerAfterStop = currentPowerState()
@@ -1010,7 +1107,8 @@ class AgentService : Service() {
             reason = reason,
             operationId = operationId,
             recoveryGeneration = recoverySession.recoveryGeneration,
-            explicit = explicit
+            explicit = explicit,
+            expectedPauseGeneration = expectedPauseGeneration
         )
 
         if (!opened) {
@@ -1036,6 +1134,36 @@ class AgentService : Service() {
         )
 
         verifyCaptureActivityLaunch(recoverySession)
+    }
+
+    private fun isRecoveryPauseGenerationCurrent(
+        expectedPauseGeneration: Long,
+        operationId: String,
+        session: RecoverySession
+    ): Boolean {
+        if (
+            AutoCapturePauseStore.isMutationCurrent(
+                expectedPauseGeneration
+            ) &&
+            !isCaptureExplicitlyStopped()
+        ) {
+            return true
+        }
+        CaptureRecoveryManager.cancel(
+            operationId,
+            session.recoveryGeneration
+        )
+        AgentOperationStore.cancel(
+            operationId,
+            "capture_pause_changed_during_recovery"
+        )
+        return false
+    }
+
+    private fun isCaptureExplicitlyStopped(): Boolean {
+        return AutoCapturePauseStore.isExplicitlyStopped(
+            applicationContext
+        )
     }
 
     private fun failRecovery(
@@ -1134,6 +1262,18 @@ class AgentService : Service() {
     private fun verifyCaptureActivityLaunch(session: RecoverySession) {
         scope.launch {
             delay(ACTIVITY_LAUNCH_VERIFY_MS)
+            if (isCaptureExplicitlyStopped()) {
+                CaptureRecoveryManager.cancel(
+                    session.operationId,
+                    session.recoveryGeneration
+                )
+                AgentOperationStore.cancel(
+                    session.operationId,
+                    "explicit_capture_stop_during_permission"
+                )
+                CaptureStateStore.markStopped()
+                return@launch
+            }
 
             val operationId = session.operationId
             val state = AgentOperationStore.stateOf(operationId)
@@ -1174,7 +1314,8 @@ class AgentService : Service() {
         reason: String,
         operationId: String,
         recoveryGeneration: Long,
-        explicit: Boolean
+        explicit: Boolean,
+        expectedPauseGeneration: Long
     ): Boolean {
         if (AppLaunchGuard.isActive()) {
             Log.w(
@@ -1191,7 +1332,8 @@ class AgentService : Service() {
             reason = reason,
             operationId = operationId,
             recoveryGeneration = recoveryGeneration,
-            explicit = explicit
+            explicit = explicit,
+            pauseGeneration = expectedPauseGeneration
         )
 
         return try {
@@ -1219,15 +1361,19 @@ class AgentService : Service() {
         )
     }
 
-    private fun cancelPendingRecovery() {
+    private fun cancelPendingRecovery(): String {
+        val pendingOperationId: String
         synchronized(scheduleLock) {
             pendingRecoveryToken += 1L
             pendingRecoveryJob?.cancel()
             pendingRecoveryJob = null
             pendingRecoveryDueAtElapsedMs = Long.MAX_VALUE
             pendingRecoveryPriority = Int.MIN_VALUE
+            pendingOperationId =
+                pendingRecoveryOperationId
             pendingRecoveryOperationId = ""
         }
+        return pendingOperationId
     }
 
     private fun currentPowerState(): Pair<Boolean, Boolean> {
@@ -1375,21 +1521,52 @@ class AgentService : Service() {
 
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                if (networkSessionTracker.onAvailable(network)) {
+                val sessionChanged =
+                    networkSessionTracker.onAvailable(network)
+                if (sessionChanged) {
                     Log.i(
                         TAG,
                         "Wi-Fi network available. generation=" +
                             networkSessionTracker.currentGeneration()
                     )
                 }
-                AgentManagementState.markNetworkAvailable()
+
+                val ipv4 =
+                    AgentStatus.currentIpv4(
+                        applicationContext,
+                        network
+                    )
+                if (ipv4 == null) {
+                    if (!promoteUsableFallbackNetwork(network) &&
+                        networkSessionTracker.isCurrent(network)
+                    ) {
+                        AgentManagementState.markNetworkUnavailable()
+                    }
+                    return
+                }
+
+                val networkChanged =
+                    if (sessionChanged) {
+                        AgentManagementState
+                            .markNetworkSessionChanged(ipv4)
+                    } else {
+                        AgentManagementState
+                            .markNetworkAvailable(ipv4)
+                    }
+                if (!networkChanged) {
+                    return
+                }
 
                 mainHandler.post {
                     requestHttpServerStart("NETWORK_AVAILABLE")
                     scheduleNsdReregister()
                 }
 
-                if (!isCaptureHealthy()) {
+                if (!isCaptureHealthy() &&
+                    !AutoCapturePauseStore.isPaused(
+                        applicationContext
+                    )
+                ) {
                     scheduleRecovery(
                         reason = "NETWORK_AVAILABLE",
                         delayMs = NETWORK_AVAILABLE_CHECK_DELAY_MS,
@@ -1405,14 +1582,13 @@ class AgentService : Service() {
                 }
 
                 if (networkSessionTracker.hasCurrentNetwork()) {
-                    AgentManagementState.markNetworkAvailable()
-                    Log.i(
-                        TAG,
-                        "Active Wi-Fi lost; using fallback network"
-                    )
-                    mainHandler.post {
-                        requestHttpServerStart("NETWORK_FALLBACK")
-                        scheduleNsdReregister()
+                    if (!promoteUsableFallbackNetwork(network)) {
+                        AgentManagementState
+                            .markNetworkUnavailable()
+                        mainHandler.post {
+                            cancelPendingNsdReregister()
+                            nsdAdvertiser.unregister()
+                        }
                     }
                 } else {
                     AgentManagementState.markNetworkUnavailable()
@@ -1442,14 +1618,64 @@ class AgentService : Service() {
                 network: Network,
                 linkProperties: android.net.LinkProperties
             ) {
-                if (
-                    !networkSessionTracker.isCurrent(network) ||
-                    AgentStatus.currentIpv4(applicationContext) == null
-                ) {
+                val ipv4 =
+                    AgentStatus.currentIpv4(
+                        applicationContext,
+                        network
+                    )
+                if (ipv4 == null) {
+                    if (
+                        networkSessionTracker.isCurrent(network) &&
+                        !promoteUsableFallbackNetwork(network)
+                    ) {
+                        AgentManagementState
+                            .markNetworkUnavailable()
+                        mainHandler.post {
+                            cancelPendingNsdReregister()
+                            if (::nsdAdvertiser.isInitialized) {
+                                nsdAdvertiser.unregister()
+                            }
+                        }
+                    }
                     return
                 }
 
-                AgentManagementState.markNetworkAvailable()
+                if (!networkSessionTracker.isCurrent(network)) {
+                    val currentIpv4 =
+                        networkSessionTracker
+                            .currentNetwork()
+                            ?.let {
+                                AgentStatus.currentIpv4(
+                                    applicationContext,
+                                    it
+                                )
+                            }
+                    if (currentIpv4 != null) {
+                        return
+                    }
+                    if (!networkSessionTracker.promote(network)) {
+                        if (!promoteUsableFallbackNetwork(network)) {
+                            AgentManagementState
+                                .markNetworkUnavailable()
+                        }
+                        return
+                    }
+                    AgentManagementState
+                        .markNetworkSessionChanged(ipv4)
+                    mainHandler.post {
+                        requestHttpServerStart(
+                            "NETWORK_LINK_FALLBACK"
+                        )
+                        scheduleNsdReregister()
+                    }
+                    return
+                }
+
+                if (!AgentManagementState
+                        .markNetworkAvailable(ipv4)
+                ) {
+                    return
+                }
                 mainHandler.post {
                     requestHttpServerStart("NETWORK_LINK_CHANGED")
                     scheduleNsdReregister()
@@ -1464,6 +1690,42 @@ class AgentService : Service() {
         } catch (e: Exception) {
             Log.e(TAG, "Network callback register failed", e)
         }
+    }
+
+    private fun promoteUsableFallbackNetwork(
+        rejectedNetwork: Network
+    ): Boolean {
+        val fallback =
+            networkSessionTracker.availableNetworks()
+                .asReversed()
+                .firstOrNull { candidate ->
+                    candidate != rejectedNetwork &&
+                        AgentStatus.currentIpv4(
+                            applicationContext,
+                            candidate
+                        ) != null
+                } ?: return false
+        val ipv4 =
+            AgentStatus.currentIpv4(
+                applicationContext,
+                fallback
+            ) ?: return false
+        if (
+            networkSessionTracker.currentNetwork() != fallback &&
+            !networkSessionTracker.promote(fallback)
+        ) {
+            return false
+        }
+        AgentManagementState.markNetworkSessionChanged(ipv4)
+        Log.i(
+            TAG,
+            "Promoted usable Wi-Fi fallback. ipv4=$ipv4"
+        )
+        mainHandler.post {
+            requestHttpServerStart("NETWORK_FALLBACK")
+            scheduleNsdReregister()
+        }
+        return true
     }
 
     /**
@@ -1482,23 +1744,37 @@ class AgentService : Service() {
 
         cancelPendingNsdReregister()
 
+        val management =
+            AgentManagementState.snapshot()
         if (
             !::nsdAdvertiser.isInitialized ||
             statusPort <= 0 ||
             !networkSessionTracker.hasCurrentNetwork() ||
-            AgentStatus.currentIpv4(applicationContext) == null
+            management.httpState !=
+                AgentManagementState.HTTP_READY ||
+            management.currentIpv4.isBlank()
         ) {
             return
         }
+        val expectedGeneration =
+            networkSessionTracker.currentGeneration()
+        val expectedIpv4 =
+            management.currentIpv4
 
         val runnable = Runnable {
             pendingNsdReregisterRunnable = null
+            val latest =
+                AgentManagementState.snapshot()
 
             if (
                 !::nsdAdvertiser.isInitialized ||
                 statusPort <= 0 ||
                 !networkSessionTracker.hasCurrentNetwork() ||
-                AgentStatus.currentIpv4(applicationContext) == null
+                latest.httpState !=
+                    AgentManagementState.HTTP_READY ||
+                latest.currentIpv4 != expectedIpv4 ||
+                networkSessionTracker.currentGeneration() !=
+                    expectedGeneration
             ) {
                 return@Runnable
             }

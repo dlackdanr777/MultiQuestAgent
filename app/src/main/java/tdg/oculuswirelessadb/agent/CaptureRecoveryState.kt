@@ -110,6 +110,15 @@ internal class CaptureRecoveryState(
     }
 
     @Synchronized
+    fun cancelActive(): RecoveryEndResult? {
+        val session = activeSession ?: return null
+        return releaseCurrent(
+            session.operationId,
+            session.recoveryGeneration
+        )
+    }
+
+    @Synchronized
     fun completeFirstFrame(
         operationId: String = "",
         recoveryGeneration: Long = 0L
