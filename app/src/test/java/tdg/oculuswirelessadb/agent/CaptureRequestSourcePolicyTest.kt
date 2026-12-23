@@ -1,0 +1,265 @@
+package tdg.oculuswirelessadb.agent
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CaptureRequestSourcePolicyTest {
+    @Test
+    fun `unknown or reason-like source fails closed`() {
+        listOf(
+            null,
+            "",
+            "WATCHDOG",
+            "APP_LAUNCH_GUARD_WATCHDOG",
+            "APP_LAUNCH_GUARD_NETWORK_AVAILABLE",
+            "APP_LAUNCH_GUARD_HTTP_RESTART",
+            "APP_LAUNCH_GUARD_APP_LAUNCH_GUARD_WATCHDOG",
+            "UNKNOWN_RECOVERY",
+            "MANUAL_START_UI"
+        ).forEach { value ->
+            assertEquals(
+                value,
+                CaptureRequestOrigin.UNKNOWN,
+                CaptureRequestOrigin.decode(value)
+            )
+        }
+    }
+
+    @Test
+    fun `structured local and manager sources are distinct`() {
+        assertEquals(
+            CaptureRequestOrigin.LOCAL_UI,
+            CaptureRequestOrigin.decode("local_ui")
+        )
+        assertEquals(
+            CaptureRequestOrigin.MANAGER_COMMAND,
+            CaptureRequestOrigin.decode("MANAGER_COMMAND")
+        )
+    }
+
+    @Test
+    fun `fresh explicit request may resume its current stop generation`() {
+        assertTrue(
+            CaptureRequestSourcePolicy.canProcessServiceRequest(
+                origin = CaptureRequestOrigin.LOCAL_UI,
+                operationPending = true,
+                expectedPauseGeneration = 7L,
+                currentPauseGeneration = 7L
+            )
+        )
+        assertTrue(
+            CaptureRequestSourcePolicy.canProcessServiceRequest(
+                origin = CaptureRequestOrigin.MANAGER_COMMAND,
+                operationPending = true,
+                expectedPauseGeneration = 7L,
+                currentPauseGeneration = 7L
+            )
+        )
+    }
+
+    @Test
+    fun `start created before stop cannot resume later`() {
+        assertFalse(
+            CaptureRequestSourcePolicy.canProcessServiceRequest(
+                origin = CaptureRequestOrigin.MANAGER_COMMAND,
+                operationPending = true,
+                expectedPauseGeneration = 6L,
+                currentPauseGeneration = 7L
+            )
+        )
+    }
+
+    @Test
+    fun `automatic or terminal request cannot be processed as explicit`() {
+        assertFalse(
+            CaptureRequestSourcePolicy.canProcessServiceRequest(
+                origin = CaptureRequestOrigin.AUTOMATIC,
+                operationPending = true,
+                expectedPauseGeneration = 7L,
+                currentPauseGeneration = 7L
+            )
+        )
+        assertFalse(
+            CaptureRequestSourcePolicy.canProcessServiceRequest(
+                origin = CaptureRequestOrigin.LOCAL_UI,
+                operationPending = false,
+                expectedPauseGeneration = 7L,
+                currentPauseGeneration = 7L
+            )
+        )
+    }
+
+    @Test
+    fun `delayed permission launch requires every current token`() {
+        assertTrue(
+            canLaunch(
+                origin = CaptureRequestOrigin.AUTOMATIC,
+                retryTicketCurrent = true,
+                operationPending = true,
+                recoveryCurrent = true,
+                explicitlyStopped = false,
+                expectedGeneration = 4L,
+                currentGeneration = 4L
+            )
+        )
+
+        listOf(
+            canLaunch(CaptureRequestOrigin.UNKNOWN, true, true, true, false, 4L, 4L),
+            canLaunch(CaptureRequestOrigin.AUTOMATIC, false, true, true, false, 4L, 4L),
+            canLaunch(CaptureRequestOrigin.AUTOMATIC, true, false, true, false, 4L, 4L),
+            canLaunch(CaptureRequestOrigin.AUTOMATIC, true, true, false, false, 4L, 4L),
+            canLaunch(CaptureRequestOrigin.AUTOMATIC, true, true, true, true, 4L, 4L),
+            canLaunch(CaptureRequestOrigin.AUTOMATIC, true, true, true, false, 4L, 5L)
+        ).forEach(::assertFalse)
+    }
+
+    @Test
+    fun `only a current local UI failure may show Agent UI`() {
+        assertTrue(
+            CaptureRequestSourcePolicy.shouldShowAgentUi(
+                origin = CaptureRequestOrigin.LOCAL_UI,
+                explicitlyStopped = false,
+                expectedPauseGeneration = 3L,
+                currentPauseGeneration = 3L
+            )
+        )
+        assertFalse(
+            CaptureRequestSourcePolicy.shouldShowAgentUi(
+                origin = CaptureRequestOrigin.MANAGER_COMMAND,
+                explicitlyStopped = false,
+                expectedPauseGeneration = 3L,
+                currentPauseGeneration = 3L
+            )
+        )
+        assertFalse(
+            CaptureRequestSourcePolicy.shouldShowAgentUi(
+                origin = CaptureRequestOrigin.AUTOMATIC,
+                explicitlyStopped = false,
+                expectedPauseGeneration = 3L,
+                currentPauseGeneration = 3L
+            )
+        )
+        assertFalse(
+            CaptureRequestSourcePolicy.shouldShowAgentUi(
+                origin = CaptureRequestOrigin.LOCAL_UI,
+                explicitlyStopped = true,
+                expectedPauseGeneration = 3L,
+                currentPauseGeneration = 3L
+            )
+        )
+        assertFalse(
+            CaptureRequestSourcePolicy.shouldShowAgentUi(
+                origin = CaptureRequestOrigin.LOCAL_UI,
+                explicitlyStopped = false,
+                expectedPauseGeneration = 3L,
+                currentPauseGeneration = 4L
+            )
+        )
+    }
+
+    @Test
+    fun `fresh explicit start supersedes older explicit request`() {
+        assertFalse(
+            CaptureRequestSourcePolicy.shouldKeepPendingRecovery(
+                pendingPriority = 100,
+                incomingPriority = 100,
+                pendingDueAtElapsedMs = 1_000L,
+                incomingDueAtElapsedMs = 1_100L,
+                pendingOperationId = "start-before-stop",
+                incomingOperationId = "start-after-stop",
+                incomingExplicit = true
+            )
+        )
+    }
+
+    @Test
+    fun `automatic earlier recovery and higher priority remain serialized`() {
+        assertTrue(
+            CaptureRequestSourcePolicy.shouldKeepPendingRecovery(
+                pendingPriority = 20,
+                incomingPriority = 20,
+                pendingDueAtElapsedMs = 1_000L,
+                incomingDueAtElapsedMs = 1_100L,
+                pendingOperationId = "",
+                incomingOperationId = "",
+                incomingExplicit = false
+            )
+        )
+        assertTrue(
+            CaptureRequestSourcePolicy.shouldKeepPendingRecovery(
+                pendingPriority = 100,
+                incomingPriority = 20,
+                pendingDueAtElapsedMs = 2_000L,
+                incomingDueAtElapsedMs = 1_000L,
+                pendingOperationId = "",
+                incomingOperationId = "",
+                incomingExplicit = false
+            )
+        )
+    }
+
+    @Test
+    fun `late stop cancellation cannot cancel a newer explicit start`() {
+        assertTrue(
+            CaptureRequestSourcePolicy
+                .isStopCancellationCurrent(
+                    expectedStopGeneration = 8L,
+                    currentPauseGeneration = 8L
+                )
+        )
+        assertFalse(
+            CaptureRequestSourcePolicy
+                .isStopCancellationCurrent(
+                    expectedStopGeneration = 8L,
+                    currentPauseGeneration = 9L
+                )
+        )
+    }
+
+    @Test
+    fun `manager command cannot resume manual stop without explicit intent`() {
+        assertFalse(
+            CaptureRequestSourcePolicy
+                .canProcessManagerCaptureCommand(
+                    manuallyStopped = true,
+                    explicitlyAllowedByManager = false
+                )
+        )
+        assertTrue(
+            CaptureRequestSourcePolicy
+                .canProcessManagerCaptureCommand(
+                    manuallyStopped = true,
+                    explicitlyAllowedByManager = true
+                )
+        )
+        assertTrue(
+            CaptureRequestSourcePolicy
+                .canProcessManagerCaptureCommand(
+                    manuallyStopped = false,
+                    explicitlyAllowedByManager = false
+                )
+        )
+    }
+
+    private fun canLaunch(
+        origin: CaptureRequestOrigin,
+        retryTicketCurrent: Boolean,
+        operationPending: Boolean,
+        recoveryCurrent: Boolean,
+        explicitlyStopped: Boolean,
+        expectedGeneration: Long,
+        currentGeneration: Long
+    ): Boolean {
+        return CaptureRequestSourcePolicy.canLaunchPermissionActivity(
+            origin = origin,
+            retryTicketCurrent = retryTicketCurrent,
+            operationPending = operationPending,
+            recoveryCurrent = recoveryCurrent,
+            explicitlyStopped = explicitlyStopped,
+            expectedPauseGeneration = expectedGeneration,
+            currentPauseGeneration = currentGeneration
+        )
+    }
+}

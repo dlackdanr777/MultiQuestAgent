@@ -17,6 +17,7 @@ internal object CaptureRecoveryDiagnostics {
         streamGeneration: Int = CaptureStateStore.streamGeneration,
         trigger: String = "",
         explicit: Boolean = false,
+        requestOrigin: String = "",
         firstFrame: Boolean = false,
         failure: String = "",
         retryAfterMs: Long = 0L,
@@ -35,6 +36,7 @@ internal object CaptureRecoveryDiagnostics {
                     "streamGeneration=$streamGeneration " +
                     "trigger=${safe(trigger)} " +
                     "explicit=$explicit " +
+                    "requestOrigin=${safe(requestOrigin)} " +
                     "interactive=${power.first} idle=${power.second} " +
                     "captureState=${safe(snapshot.state)} " +
                     "cleanup=${CaptureService.isCleanupInProgress} " +

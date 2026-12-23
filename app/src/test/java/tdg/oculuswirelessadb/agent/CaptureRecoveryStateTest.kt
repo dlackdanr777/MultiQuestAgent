@@ -281,6 +281,28 @@ class CaptureRecoveryStateTest {
         assertNull(state.snapshot(1_001L).activeSession)
     }
 
+    @Test
+    fun `recovery session preserves structured request origin`() {
+        val state = CaptureRecoveryState()
+
+        val session = state.begin(
+            operationId = "manager-restart",
+            trigger = "APP_LAUNCH_GUARD_HTTP_RESTART_CAPTURE",
+            explicit = true,
+            nowElapsedMs = 1_000L,
+            requestOrigin = CaptureRequestOrigin.MANAGER_COMMAND
+        ).session
+
+        assertEquals(
+            CaptureRequestOrigin.MANAGER_COMMAND,
+            session?.requestOrigin
+        )
+        assertEquals(
+            "APP_LAUNCH_GUARD_HTTP_RESTART_CAPTURE",
+            session?.trigger
+        )
+    }
+
     private fun failAutomatic(
         state: CaptureRecoveryState,
         operationId: String,

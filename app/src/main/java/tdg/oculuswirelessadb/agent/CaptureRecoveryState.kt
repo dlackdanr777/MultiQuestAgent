@@ -11,6 +11,7 @@ internal data class RecoverySession(
     val operationId: String,
     val trigger: String,
     val explicit: Boolean,
+    val requestOrigin: CaptureRequestOrigin,
     val startedAtElapsedMs: Long
 )
 
@@ -59,7 +60,9 @@ internal class CaptureRecoveryState(
         operationId: String,
         trigger: String,
         explicit: Boolean,
-        nowElapsedMs: Long
+        nowElapsedMs: Long,
+        requestOrigin: CaptureRequestOrigin =
+            CaptureRequestOrigin.AUTOMATIC
     ): RecoveryBeginResult {
         val automaticDecision = automaticDecision(nowElapsedMs)
         if (!explicit && (!automaticDecision.allowed || activeSession != null)) {
@@ -76,6 +79,7 @@ internal class CaptureRecoveryState(
             operationId = operationId,
             trigger = trigger.take(80),
             explicit = explicit,
+            requestOrigin = requestOrigin,
             startedAtElapsedMs = nowElapsedMs
         )
         activeSession = session

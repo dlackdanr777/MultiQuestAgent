@@ -9,12 +9,14 @@ internal object CaptureRecoveryManager {
     fun begin(
         operationId: String,
         trigger: String,
-        explicit: Boolean
+        explicit: Boolean,
+        requestOrigin: CaptureRequestOrigin
     ): RecoveryBeginResult {
         return state.begin(
             operationId = operationId,
             trigger = trigger,
             explicit = explicit,
+            requestOrigin = requestOrigin,
             nowElapsedMs = SystemClock.elapsedRealtime()
         )
     }
@@ -78,6 +80,13 @@ internal object CaptureRecoveryManager {
             .put("recoveryGeneration", active?.recoveryGeneration ?: 0L)
             .put("trigger", active?.trigger.orEmpty())
             .put("explicit", active?.explicit ?: false)
+            .put(
+                "requestOrigin",
+                active
+                    ?.requestOrigin
+                    ?.wireValue
+                    .orEmpty()
+            )
             .put(
                 "elapsedMs",
                 active?.let {

@@ -22,12 +22,15 @@ import tdg.oculuswirelessadb.agent.AgentService
 import tdg.oculuswirelessadb.agent.AgentUiState
 import tdg.oculuswirelessadb.agent.AutoCapturePauseStore
 import tdg.oculuswirelessadb.agent.AppLaunchGuard
+import tdg.oculuswirelessadb.agent.CaptureRequestOrigin
+import tdg.oculuswirelessadb.agent.CaptureRequestSourcePolicy
 import tdg.oculuswirelessadb.agent.CaptureRecoveryDiagnostics
 import tdg.oculuswirelessadb.agent.CaptureRecoveryManager
 import tdg.oculuswirelessadb.agent.KeepAliveController
 import tdg.oculuswirelessadb.capture.CaptureService
 import tdg.oculuswirelessadb.capture.CaptureStateStore
 import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicLong
 
 class CapturePermissionActivity : AppCompatActivity() {
 
@@ -39,6 +42,7 @@ class CapturePermissionActivity : AppCompatActivity() {
         private const val EXTRA_OPERATION_ID = "captureOperationId"
         private const val EXTRA_RECOVERY_GENERATION = "captureRecoveryGeneration"
         private const val EXTRA_EXPLICIT = "captureExplicit"
+        private const val EXTRA_REQUEST_ORIGIN = "captureRequestOrigin"
         private const val EXTRA_PAUSE_GENERATION = "capturePauseGeneration"
 
         private const val REQUEST_DELAY_MS = 250L
@@ -51,9 +55,14 @@ class CapturePermissionActivity : AppCompatActivity() {
 
         private var currentRef: WeakReference<CapturePermissionActivity>? = null
         private val companionHandler = Handler(Looper.getMainLooper())
+        private val pendingRetryToken = AtomicLong(0L)
+
+        @Volatile
+        private var pendingRetryRunnable: Runnable? = null
 
         /** 앱 종료 명령과 동시에 떠 있는 MediaProjection 권한 UI를 닫습니다. */
         fun finishCurrentForUiDisable() {
+            cancelPendingRetryLaunch("ui_disabled")
             val action = Runnable {
                 currentRef
                     ?.get()
@@ -72,6 +81,7 @@ class CapturePermissionActivity : AppCompatActivity() {
          * launch 이후 반복 정리는 수행하지 않습니다.
          */
         fun finishCurrentForExternalLaunchNow() {
+            cancelPendingRetryLaunch("external_launch")
             val action = Runnable {
                 currentRef
                     ?.get()
@@ -90,6 +100,7 @@ class CapturePermissionActivity : AppCompatActivity() {
         }
 
         fun finishCurrentForRecoverySupersede(operationId: String) {
+            cancelPendingRetryLaunch("recovery_superseded")
             val action = Runnable {
                 currentRef
                     ?.get()
@@ -103,12 +114,14 @@ class CapturePermissionActivity : AppCompatActivity() {
             }
         }
 
-        fun createIntent(
+        internal fun createIntent(
             context: Context,
             reason: String,
             operationId: String = "",
             recoveryGeneration: Long = 0L,
             explicit: Boolean = false,
+            requestOrigin: CaptureRequestOrigin =
+                CaptureRequestOrigin.AUTOMATIC,
             pauseGeneration: Long = 0L
         ): Intent {
             return Intent(context, CapturePermissionActivity::class.java).apply {
@@ -122,8 +135,24 @@ class CapturePermissionActivity : AppCompatActivity() {
                 putExtra(EXTRA_OPERATION_ID, operationId)
                 putExtra(EXTRA_RECOVERY_GENERATION, recoveryGeneration)
                 putExtra(EXTRA_EXPLICIT, explicit)
+                putExtra(
+                    EXTRA_REQUEST_ORIGIN,
+                    requestOrigin.wireValue
+                )
                 putExtra(EXTRA_PAUSE_GENERATION, pauseGeneration)
             }
+        }
+
+        private fun cancelPendingRetryLaunch(reason: String) {
+            pendingRetryToken.incrementAndGet()
+            pendingRetryRunnable?.let(
+                companionHandler::removeCallbacks
+            )
+            pendingRetryRunnable = null
+            Log.i(
+                TAG,
+                "Pending CapturePermissionActivity retry cancelled. reason=$reason"
+            )
         }
     }
 
@@ -138,6 +167,8 @@ class CapturePermissionActivity : AppCompatActivity() {
     private var operationId: String = ""
     private var recoveryGeneration: Long = 0L
     private var explicit: Boolean = false
+    private var requestOrigin: CaptureRequestOrigin =
+        CaptureRequestOrigin.AUTOMATIC
     private var pauseGeneration: Long = 0L
     private var flowStartedAtElapsedMs: Long = 0L
 
@@ -164,9 +195,27 @@ class CapturePermissionActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        currentRef = WeakReference(this)
         readIntentData(intent)
         flowStartedAtElapsedMs = SystemClock.elapsedRealtime()
+
+        if (!isCaptureFlowCurrent()) {
+            rejectCaptureFlow(
+                "capture_activity_intent_stale"
+            )
+            finishCaptureTaskCleanly(
+                cancelPendingRetry = false
+            )
+            return
+        }
+
+        Log.i(
+            TAG,
+            "Capture permission lifecycle. event=onCreate " +
+                    "origin=${requestOrigin.wireValue} " +
+                    "reason=$reason operationId=$operationId " +
+                    "pauseGeneration=$pauseGeneration"
+        )
+        currentRef = WeakReference(this)
         AgentUiState.isCapturePermissionActivityAlive = true
 
         /*
@@ -203,13 +252,6 @@ class CapturePermissionActivity : AppCompatActivity() {
             }
         )
 
-        if (operationId.isBlank()) {
-            operationId = AgentOperationStore.begin(
-                type = AgentOperationStore.TYPE_CAPTURE_START,
-                reason = reason.ifBlank { "CapturePermissionActivity" }
-            )
-        }
-
         AgentOperationStore.markDispatched(
             operationId,
             "CapturePermissionActivity.onCreate"
@@ -231,6 +273,16 @@ class CapturePermissionActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+
+        if (!isCaptureFlowCurrent()) {
+            rejectCaptureFlow(
+                "capture_activity_resumed_stale"
+            )
+            finishCaptureTaskCleanly(
+                cancelPendingRetry = false
+            )
+            return
+        }
 
         if (AppLaunchGuard.isActive()) {
             Log.i(
@@ -263,10 +315,37 @@ class CapturePermissionActivity : AppCompatActivity() {
             EXTRA_EXPLICIT,
             false
         )
+        val incomingRequestOrigin =
+            CaptureRequestOrigin.decode(
+                intent.getStringExtra(EXTRA_REQUEST_ORIGIN)
+            )
         val incomingPauseGeneration = intent.getLongExtra(
             EXTRA_PAUSE_GENERATION,
             0L
         )
+
+        if (
+            !isIncomingCaptureFlowCurrent(
+                incomingRequestOrigin,
+                incomingOperationId,
+                incomingRecoveryGeneration,
+                incomingPauseGeneration
+            )
+        ) {
+            cancelCaptureRequest(
+                operationId = incomingOperationId,
+                recoveryGeneration =
+                    incomingRecoveryGeneration,
+                message = "capture_activity_intent_stale"
+            )
+            Log.i(
+                TAG,
+                "Stale CapturePermissionActivity new Intent rejected. " +
+                        "origin=${incomingRequestOrigin.wireValue} " +
+                        "operationId=$incomingOperationId"
+            )
+            return
+        }
 
         if (AppLaunchGuard.isActive()) {
             Log.i(
@@ -328,15 +407,19 @@ class CapturePermissionActivity : AppCompatActivity() {
                     operationId = incomingOperationId,
                     recoveryGeneration = incomingRecoveryGeneration,
                     explicit = incomingExplicit,
+                    requestOrigin = incomingRequestOrigin,
                     pauseGeneration = incomingPauseGeneration
                 )
                 finishForRecoverySupersede(operationId)
-                companionHandler.postDelayed({
-                    try {
-                        applicationContext.startActivity(retryIntent)
-                    } catch (_: Exception) {
-                    }
-                }, REQUEST_DELAY_MS)
+                schedulePermissionRetry(
+                    retryIntent = retryIntent,
+                    operationId = incomingOperationId,
+                    recoveryGeneration =
+                        incomingRecoveryGeneration,
+                    requestOrigin = incomingRequestOrigin,
+                    pauseGeneration =
+                        incomingPauseGeneration
+                )
             }
             return
         }
@@ -349,6 +432,7 @@ class CapturePermissionActivity : AppCompatActivity() {
             0L
         )
         explicit = intent.getBooleanExtra(EXTRA_EXPLICIT, false)
+        requestOrigin = incomingRequestOrigin
         pauseGeneration = intent.getLongExtra(
             EXTRA_PAUSE_GENERATION,
             0L
@@ -376,9 +460,193 @@ class CapturePermissionActivity : AppCompatActivity() {
         explicit = intent
             ?.getBooleanExtra(EXTRA_EXPLICIT, false)
             ?: false
+        requestOrigin = CaptureRequestOrigin.decode(
+            intent?.getStringExtra(EXTRA_REQUEST_ORIGIN)
+        )
         pauseGeneration = intent
             ?.getLongExtra(EXTRA_PAUSE_GENERATION, 0L)
             ?: 0L
+    }
+
+    private fun isCaptureFlowCurrent(): Boolean {
+        return isIncomingCaptureFlowCurrent(
+            requestOrigin,
+            operationId,
+            recoveryGeneration,
+            pauseGeneration
+        )
+    }
+
+    private fun isIncomingCaptureFlowCurrent(
+        incomingRequestOrigin: CaptureRequestOrigin,
+        incomingOperationId: String,
+        incomingRecoveryGeneration: Long,
+        incomingPauseGeneration: Long
+    ): Boolean {
+        return CaptureRequestSourcePolicy
+            .canLaunchPermissionActivity(
+                origin = incomingRequestOrigin,
+                retryTicketCurrent = true,
+                operationPending =
+                    AgentOperationStore.isPending(
+                        incomingOperationId
+                    ),
+                recoveryCurrent =
+                    incomingRecoveryGeneration > 0L &&
+                            CaptureRecoveryManager.isCurrent(
+                                incomingOperationId,
+                                incomingRecoveryGeneration
+                            ),
+                explicitlyStopped =
+                    AutoCapturePauseStore
+                        .isExplicitlyStopped(this),
+                expectedPauseGeneration =
+                    incomingPauseGeneration,
+                currentPauseGeneration =
+                    AutoCapturePauseStore
+                        .mutationGeneration()
+            )
+    }
+
+    private fun rejectCaptureFlow(message: String) {
+        Log.i(
+            TAG,
+            "CapturePermissionActivity flow rejected. " +
+                    "message=$message " +
+                    "origin=${requestOrigin.wireValue} " +
+                    "operationId=$operationId"
+        )
+        cancelCaptureRequest(
+            operationId = operationId,
+            recoveryGeneration = recoveryGeneration,
+            message = message
+        )
+    }
+
+    private fun cancelCaptureRequest(
+        operationId: String,
+        recoveryGeneration: Long,
+        message: String
+    ) {
+        if (
+            operationId.isNotBlank() &&
+            AgentOperationStore.isPending(operationId)
+        ) {
+            AgentOperationStore.cancel(operationId, message)
+        }
+        if (recoveryGeneration > 0L) {
+            CaptureRecoveryManager.cancel(
+                operationId,
+                recoveryGeneration
+            )
+        }
+    }
+
+    private fun schedulePermissionRetry(
+        retryIntent: Intent,
+        operationId: String,
+        recoveryGeneration: Long,
+        requestOrigin: CaptureRequestOrigin,
+        pauseGeneration: Long
+    ) {
+        cancelPendingRetryLaunch(
+            "replace_pending_retry"
+        )
+        val token = pendingRetryToken.incrementAndGet()
+        lateinit var runnable: Runnable
+        runnable = Runnable {
+            if (token != pendingRetryToken.get()) {
+                return@Runnable
+            }
+            if (pendingRetryRunnable === runnable) {
+                pendingRetryRunnable = null
+            }
+
+            val launchAllowed =
+                CaptureRequestSourcePolicy
+                    .canLaunchPermissionActivity(
+                        origin = requestOrigin,
+                        retryTicketCurrent = true,
+                        operationPending =
+                            AgentOperationStore.isPending(
+                                operationId
+                            ),
+                        recoveryCurrent =
+                            CaptureRecoveryManager.isCurrent(
+                                operationId,
+                                recoveryGeneration
+                            ),
+                        explicitlyStopped =
+                            AutoCapturePauseStore
+                                .isExplicitlyStopped(
+                                    applicationContext
+                                ),
+                        expectedPauseGeneration =
+                            pauseGeneration,
+                        currentPauseGeneration =
+                            AutoCapturePauseStore
+                                .mutationGeneration()
+                    )
+
+            if (!launchAllowed) {
+                cancelCaptureRequest(
+                    operationId = operationId,
+                    recoveryGeneration =
+                        recoveryGeneration,
+                    message =
+                        "pending_capture_activity_retry_stale"
+                )
+                Log.i(
+                    TAG,
+                    "Pending CapturePermissionActivity retry ignored. " +
+                            "origin=${requestOrigin.wireValue} " +
+                            "operationId=$operationId"
+                )
+                return@Runnable
+            }
+
+            try {
+                val launched =
+                    AutoCapturePauseStore
+                        .runIfMutationCurrent(
+                            pauseGeneration
+                        ) {
+                            applicationContext
+                                .startActivity(retryIntent)
+                        }
+
+                if (!launched) {
+                    cancelCaptureRequest(
+                        operationId = operationId,
+                        recoveryGeneration =
+                            recoveryGeneration,
+                        message =
+                            "capture_pause_changed_before_activity_launch"
+                    )
+                }
+            } catch (e: Exception) {
+                Log.e(
+                    TAG,
+                    "Pending CapturePermissionActivity retry failed. " +
+                            "origin=${requestOrigin.wireValue} " +
+                            "operationId=$operationId",
+                    e
+                )
+                AgentOperationStore.fail(
+                    operationId,
+                    e.message
+                        ?: "capture_activity_retry_failed",
+                    retryable = true
+                )
+                CaptureRecoveryManager.fail(
+                    operationId,
+                    recoveryGeneration
+                )
+            }
+        }
+
+        pendingRetryRunnable = runnable
+        companionHandler.postDelayed(runnable, REQUEST_DELAY_MS)
     }
 
     private fun isScreenInteractive(): Boolean {
@@ -427,20 +695,13 @@ class CapturePermissionActivity : AppCompatActivity() {
     private fun requestCapturePermissionOnce() {
         if (requested || resultHandled || finishingCaptureTask) return
 
-        if (
-            recoveryGeneration > 0L &&
-            !CaptureRecoveryManager.isCurrent(
-                operationId,
-                recoveryGeneration
+        if (!isCaptureFlowCurrent()) {
+            rejectCaptureFlow(
+                "capture_permission_request_stale"
             )
-        ) {
-            Log.i(
-                TAG,
-                "Stale capture permission request ignored. " +
-                        "operationId=$operationId " +
-                        "recoveryGeneration=$recoveryGeneration"
+            finishCaptureTaskCleanly(
+                cancelPendingRetry = false
             )
-            finishCaptureTaskCleanly()
             return
         }
 
@@ -518,19 +779,6 @@ class CapturePermissionActivity : AppCompatActivity() {
         }
 
         try {
-            if (
-                AutoCapturePauseStore.isExplicitlyStopped(this) ||
-                !AutoCapturePauseStore.isMutationCurrent(
-                    pauseGeneration
-                )
-            ) {
-                failOperationOnlyAndFinish(
-                    message = "capture_stopped_after_request",
-                    retryable = false
-                )
-                return
-            }
-
             requested = true
             CaptureStateStore.markWaitingPermission(operationId)
             AgentOperationStore.markWaitingPermission(
@@ -556,7 +804,28 @@ class CapturePermissionActivity : AppCompatActivity() {
                 PERMISSION_RESULT_TIMEOUT_MS
             )
 
-            startActivityForResult(captureIntent, REQUEST_CAPTURE)
+            val launched =
+                AutoCapturePauseStore.runIfMutationCurrent(
+                    pauseGeneration
+                ) {
+                    startActivityForResult(
+                        captureIntent,
+                        REQUEST_CAPTURE
+                    )
+                }
+
+            if (!launched) {
+                requested = false
+                handler.removeCallbacks(
+                    permissionTimeoutRunnable
+                )
+                rejectCaptureFlow(
+                    "capture_pause_changed_before_permission_ui"
+                )
+                finishCaptureTaskCleanly(
+                    cancelPendingRetry = false
+                )
+            }
         } catch (e: Exception) {
             Log.e(TAG, "화면공유 권한 요청 실패. reason=$reason", e)
             failAndFinishAccordingToSource(
@@ -576,6 +845,16 @@ class CapturePermissionActivity : AppCompatActivity() {
         if (requestCode != REQUEST_CAPTURE) return
         if (resultHandled || finishingCaptureTask) return
 
+        if (!isCaptureFlowCurrent()) {
+            rejectCaptureFlow(
+                "capture_permission_result_stale"
+            )
+            finishCaptureTaskCleanly(
+                cancelPendingRetry = false
+            )
+            return
+        }
+
         if (AppLaunchGuard.isActive()) {
             Log.w(
                 TAG,
@@ -592,60 +871,6 @@ class CapturePermissionActivity : AppCompatActivity() {
         requested = false
 
         if (resultCode == RESULT_OK && data != null) {
-            if (
-                AutoCapturePauseStore.isExplicitlyStopped(this) ||
-                !AutoCapturePauseStore.isMutationCurrent(
-                    pauseGeneration
-                )
-            ) {
-                CaptureRecoveryManager.cancel(
-                    operationId,
-                    recoveryGeneration
-                )
-                AgentOperationStore.cancel(
-                    operationId,
-                    "capture_stopped_before_permission_result"
-                )
-                finishCaptureTaskCleanly()
-                return
-            }
-
-            if (operationId.isBlank()) {
-                operationId = AgentOperationStore.begin(
-                    type = AgentOperationStore.TYPE_CAPTURE_START,
-                    reason = "late_permission_result_$reason"
-                )
-            } else if (!AgentOperationStore.isPending(operationId)) {
-                Log.i(
-                    TAG,
-                    "Late permission result ignored for terminal operation. " +
-                            "operationId=$operationId"
-                )
-                CaptureRecoveryManager.cancel(
-                    operationId,
-                    recoveryGeneration
-                )
-                finishCaptureTaskCleanly()
-                return
-            }
-
-            if (
-                recoveryGeneration > 0L &&
-                !CaptureRecoveryManager.isCurrent(
-                    operationId,
-                    recoveryGeneration
-                )
-            ) {
-                Log.i(
-                    TAG,
-                    "Stale permission result ignored. " +
-                            "operationId=$operationId " +
-                            "recoveryGeneration=$recoveryGeneration"
-                )
-                finishCaptureTaskCleanly()
-                return
-            }
-
             Log.i(
                 TAG,
                 "화면공유 권한 획득 성공. reason=$reason operationId=$operationId"
@@ -681,6 +906,8 @@ class CapturePermissionActivity : AppCompatActivity() {
                 durationMs = DENIED_RETRY_PAUSE_MS,
                 reason = "MEDIA_PROJECTION_DENIED"
             )
+            pauseGeneration =
+                AutoCapturePauseStore.mutationGeneration()
 
             CaptureStateStore.setError("media_projection_permission_denied")
             failRecovery(
@@ -720,6 +947,22 @@ class CapturePermissionActivity : AppCompatActivity() {
                         "frameAgeMs=${snapshot.frameAgeMs} operationId=$operationId"
             )
             finishCaptureTaskCleanly()
+            return
+        }
+
+        if (
+            AutoCapturePauseStore.isExplicitlyStopped(this) ||
+            !AutoCapturePauseStore.isMutationCurrent(
+                pauseGeneration
+            )
+        ) {
+            rejectCaptureFlow(
+                "capture_pause_changed_while_waiting_for_frame"
+            )
+            CaptureService.stop(this)
+            finishCaptureTaskCleanly(
+                cancelPendingRetry = false
+            )
             return
         }
 
@@ -847,6 +1090,7 @@ class CapturePermissionActivity : AppCompatActivity() {
             recoveryGeneration = recoveryGeneration,
             trigger = reason,
             explicit = explicit,
+            requestOrigin = requestOrigin.wireValue,
             failure = message,
             retryAfterMs = failure?.retryAfterMs ?: 0L,
             elapsedMs = if (flowStartedAtElapsedMs > 0L) {
@@ -862,35 +1106,47 @@ class CapturePermissionActivity : AppCompatActivity() {
     }
 
     /**
-     * WPF/와치독/부팅 복구에서 발생한 실패는 MainActivity를 전면에 표시하지 않습니다.
-     * 수동으로 Agent 화면에서 시작한 요청만 오류 UI를 보여 줍니다.
+     * 자동·관리자 요청의 실패는 MainActivity를 전면에 표시하지 않습니다.
+     * Agent 로컬 UI에서 명시적으로 시작한 현재 요청만 오류 UI를 보여 줍니다.
      */
     private fun finishAccordingToSource() {
-        if (isRemoteOrAutomaticRequest()) {
-            finishCaptureTaskCleanly()
-        } else {
+        if (
+            CaptureRequestSourcePolicy.shouldShowAgentUi(
+                origin = requestOrigin,
+                explicitlyStopped =
+                    AutoCapturePauseStore
+                        .isExplicitlyStopped(this),
+                expectedPauseGeneration =
+                    pauseGeneration,
+                currentPauseGeneration =
+                    AutoCapturePauseStore
+                        .mutationGeneration()
+            )
+        ) {
             showAgentUiAndFinish()
+        } else {
+            finishCaptureTaskCleanly()
         }
-    }
-
-    private fun isRemoteOrAutomaticRequest(): Boolean {
-        val normalized = reason.trim().uppercase()
-
-        return normalized.startsWith("HTTP_") ||
-                normalized.startsWith("WATCHDOG") ||
-                normalized.startsWith("NETWORK_") ||
-                normalized.startsWith("SCREEN_") ||
-                normalized.startsWith("SERVICE_") ||
-                normalized.startsWith("ON_START_COMMAND") ||
-                normalized.startsWith("DEVICE_IDLE_") ||
-                normalized.startsWith("PAUSED_") ||
-                normalized.startsWith("AUTO_") ||
-                normalized.startsWith("BOOT_") ||
-                normalized.startsWith("FORCE_REFRESH_")
     }
 
     private fun showAgentUiAndFinish() {
         if (finishingCaptureTask) return
+        if (
+            !CaptureRequestSourcePolicy.shouldShowAgentUi(
+                origin = requestOrigin,
+                explicitlyStopped =
+                    AutoCapturePauseStore
+                        .isExplicitlyStopped(this),
+                expectedPauseGeneration =
+                    pauseGeneration,
+                currentPauseGeneration =
+                    AutoCapturePauseStore
+                        .mutationGeneration()
+            )
+        ) {
+            finishCaptureTaskCleanly()
+            return
+        }
 
         try {
             val agentIntent = Intent(this, MainActivity::class.java).apply {
@@ -901,7 +1157,18 @@ class CapturePermissionActivity : AppCompatActivity() {
                 putExtra("suppressAutoStartOnce", true)
             }
 
-            startActivity(agentIntent)
+            val shown =
+                AutoCapturePauseStore.runIfMutationCurrent(
+                    pauseGeneration
+                ) {
+                    startActivity(agentIntent)
+                }
+            if (!shown) {
+                Log.i(
+                    TAG,
+                    "Agent UI launch suppressed after capture stop race"
+                )
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Agent UI 표시 실패", e)
         }
@@ -935,6 +1202,7 @@ class CapturePermissionActivity : AppCompatActivity() {
             return
         }
 
+        cancelPendingRetryLaunch("instance_recovery_superseded")
         finishingCaptureTask = true
         requested = false
         resultHandled = true
@@ -960,6 +1228,7 @@ class CapturePermissionActivity : AppCompatActivity() {
     private fun finishForExternalLaunch() {
         if (finishingCaptureTask) return
 
+        cancelPendingRetryLaunch("instance_external_launch")
         finishingCaptureTask = true
         requested = false
         resultHandled = true
@@ -999,6 +1268,7 @@ class CapturePermissionActivity : AppCompatActivity() {
     private fun finishForUiDisable() {
         if (finishingCaptureTask) return
 
+        cancelPendingRetryLaunch("instance_ui_disabled")
         requested = false
         resultHandled = true
         handler.removeCallbacksAndMessages(null)
@@ -1017,6 +1287,7 @@ class CapturePermissionActivity : AppCompatActivity() {
     }
 
     private fun finishCleanly() {
+        cancelPendingRetryLaunch("activity_finished")
         finishingCaptureTask = true
         handler.removeCallbacksAndMessages(null)
 
@@ -1031,8 +1302,15 @@ class CapturePermissionActivity : AppCompatActivity() {
         }
     }
 
-    private fun finishCaptureTaskCleanly() {
+    private fun finishCaptureTaskCleanly(
+        cancelPendingRetry: Boolean = true
+    ) {
         if (finishingCaptureTask) return
+        if (cancelPendingRetry) {
+            cancelPendingRetryLaunch(
+                "capture_task_finished"
+            )
+        }
         finishingCaptureTask = true
 
         handler.removeCallbacksAndMessages(null)

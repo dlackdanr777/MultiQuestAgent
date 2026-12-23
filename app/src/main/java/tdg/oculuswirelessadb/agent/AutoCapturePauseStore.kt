@@ -77,8 +77,9 @@ object AutoCapturePauseStore {
     @Synchronized
     fun pauseIndefinitely(
         context: Context,
-        reason: String
-    ) {
+        reason: String,
+        afterPause: (Long) -> Unit = {}
+    ): Long {
         context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
@@ -91,10 +92,43 @@ object AutoCapturePauseStore {
             TAG,
             "Auto capture paused indefinitely. reason=$reason"
         )
+        val generation = captureMutationGeneration.get()
+        afterPause(generation)
+        return generation
     }
 
     @Synchronized
     fun resume(context: Context) {
+        resumeLocked(context)
+    }
+
+    @Synchronized
+    fun resumeIfMutationCurrent(
+        context: Context,
+        expectedGeneration: Long
+    ): Long? {
+        if (captureMutationGeneration.get() != expectedGeneration) {
+            return null
+        }
+
+        resumeLocked(context)
+        return captureMutationGeneration.get()
+    }
+
+    @Synchronized
+    fun runIfMutationCurrent(
+        expectedGeneration: Long,
+        action: () -> Unit
+    ): Boolean {
+        if (captureMutationGeneration.get() != expectedGeneration) {
+            return false
+        }
+
+        action()
+        return true
+    }
+
+    private fun resumeLocked(context: Context) {
         context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
@@ -127,11 +161,15 @@ object AutoCapturePauseStore {
             reason.contains("UI_DISABLED")
     }
 
+    @Synchronized
     fun mutationGeneration(): Long =
         captureMutationGeneration.get()
 
-    fun isMutationCurrent(expectedGeneration: Long): Boolean =
-        captureMutationGeneration.get() == expectedGeneration
+    @Synchronized
+    fun isMutationCurrent(expectedGeneration: Long): Boolean {
+        return captureMutationGeneration.get() ==
+                expectedGeneration
+    }
 
     fun pauseUntilMs(context: Context): Long {
         return context.applicationContext

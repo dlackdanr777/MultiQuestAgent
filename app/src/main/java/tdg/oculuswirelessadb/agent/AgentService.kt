@@ -55,6 +55,11 @@ class AgentService : Service() {
 
         private const val EXTRA_REASON = "reason"
         private const val EXTRA_OPERATION_ID = "operationId"
+        private const val EXTRA_REQUEST_ORIGIN = "captureRequestOrigin"
+        private const val EXTRA_REQUEST_PAUSE_GENERATION =
+            "captureRequestPauseGeneration"
+        private const val EXTRA_STOP_PAUSE_GENERATION =
+            "stopPauseGeneration"
 
         private const val TAG = "MQ-Agent"
         private const val CHANNEL_ID = "multiquest_agent"
@@ -108,47 +113,78 @@ class AgentService : Service() {
             ContextCompat.startForegroundService(context, intent)
         }
 
-        fun requestCaptureStart(
+        internal fun requestCaptureStart(
             context: Context,
-            reason: String
+            reason: String,
+            origin: CaptureRequestOrigin =
+                CaptureRequestOrigin.MANAGER_COMMAND
         ): String {
             return enqueueCaptureRequest(
                 context = context,
                 action = ACTION_REQUEST_CAPTURE_START,
                 operationType = AgentOperationStore.TYPE_CAPTURE_START,
-                reason = reason
+                reason = reason,
+                origin = origin
             )
         }
 
-        fun requestCaptureRestart(
+        internal fun requestCaptureRestart(
             context: Context,
-            reason: String
+            reason: String,
+            origin: CaptureRequestOrigin =
+                CaptureRequestOrigin.MANAGER_COMMAND
         ): String {
             return enqueueCaptureRequest(
                 context = context,
                 action = ACTION_REQUEST_CAPTURE_RESTART,
                 operationType = AgentOperationStore.TYPE_CAPTURE_RESTART,
-                reason = reason
+                reason = reason,
+                origin = origin
             )
         }
 
         fun cancelCaptureRecovery(
             context: Context,
-            reason: String
+            reason: String,
+            expectedStopGeneration: Long
         ) {
             val intent = Intent(context, AgentService::class.java).apply {
                 action = ACTION_CANCEL_CAPTURE_RECOVERY
                 putExtra(EXTRA_REASON, reason)
+                putExtra(
+                    EXTRA_STOP_PAUSE_GENERATION,
+                    expectedStopGeneration
+                )
             }
-            context.startService(intent)
+
+            AutoCapturePauseStore.runIfMutationCurrent(
+                expectedStopGeneration
+            ) {
+                CaptureService.stop(context)
+                CaptureStateStore.markStopped()
+                try {
+                    context.startService(intent)
+                } catch (e: Exception) {
+                    Log.e(
+                        TAG,
+                        "Capture stop cancellation dispatch failed. " +
+                                "expectedStopGeneration=" +
+                                "$expectedStopGeneration",
+                        e
+                    )
+                }
+            }
         }
 
         private fun enqueueCaptureRequest(
             context: Context,
             action: String,
             operationType: String,
-            reason: String
+            reason: String,
+            origin: CaptureRequestOrigin
         ): String {
+            val requestPauseGeneration =
+                AutoCapturePauseStore.mutationGeneration()
             val operationId = AgentOperationStore.begin(
                 type = operationType,
                 reason = reason
@@ -158,6 +194,14 @@ class AgentService : Service() {
                 this.action = action
                 putExtra(EXTRA_REASON, reason)
                 putExtra(EXTRA_OPERATION_ID, operationId)
+                putExtra(
+                    EXTRA_REQUEST_ORIGIN,
+                    origin.wireValue
+                )
+                putExtra(
+                    EXTRA_REQUEST_PAUSE_GENERATION,
+                    requestPauseGeneration
+                )
             }
 
             try {
@@ -378,57 +422,78 @@ class AgentService : Service() {
             }
 
             ACTION_REQUEST_CAPTURE_START -> {
-                AutoCapturePauseStore.resume(applicationContext)
-                scheduleRecovery(
-                    reason = intent.getStringExtra(EXTRA_REASON)
-                        .orEmpty()
-                        .ifBlank { "EXPLICIT_CAPTURE_START" },
-                    delayMs = 0L,
-                    operationId = intent.getStringExtra(EXTRA_OPERATION_ID).orEmpty(),
-                    restart = false,
-                    priority = PRIORITY_EXPLICIT,
-                    addJitter = false
+                handleExplicitCaptureRequest(
+                    intent = intent,
+                    restart = false
                 )
             }
 
             ACTION_REQUEST_CAPTURE_RESTART -> {
-                AutoCapturePauseStore.resume(applicationContext)
-                scheduleRecovery(
-                    reason = intent.getStringExtra(EXTRA_REASON)
-                        .orEmpty()
-                        .ifBlank { "EXPLICIT_CAPTURE_RESTART" },
-                    delayMs = 0L,
-                    operationId = intent.getStringExtra(EXTRA_OPERATION_ID).orEmpty(),
-                    restart = true,
-                    priority = PRIORITY_EXPLICIT,
-                    addJitter = false
+                handleExplicitCaptureRequest(
+                    intent = intent,
+                    restart = true
                 )
             }
 
             ACTION_CANCEL_CAPTURE_RECOVERY -> {
-                val pendingOperationId =
-                    cancelPendingRecovery()
-                if (pendingOperationId.isNotBlank()) {
-                    AgentOperationStore.cancel(
-                        pendingOperationId,
-                        "explicit_capture_stop"
+                val expectedStopGeneration =
+                    intent.getLongExtra(
+                        EXTRA_STOP_PAUSE_GENERATION,
+                        Long.MIN_VALUE
                     )
-                }
-                CapturePermissionActivity
-                    .finishCurrentForUiDisable()
-                CaptureRecoveryManager.cancelActive()?.let { result ->
-                    AgentOperationStore.cancel(
-                        result.session.operationId,
-                        "explicit_capture_stop"
+                val currentPauseGeneration =
+                    AutoCapturePauseStore.mutationGeneration()
+                val cancellationCurrent =
+                    CaptureRequestSourcePolicy
+                        .isStopCancellationCurrent(
+                            expectedStopGeneration,
+                            currentPauseGeneration
+                        )
+
+                if (!cancellationCurrent) {
+                    Log.i(
+                        TAG,
+                        "Stale capture stop cancellation ignored. " +
+                                "expectedStopGeneration=" +
+                                "$expectedStopGeneration " +
+                                "currentPauseGeneration=" +
+                                "$currentPauseGeneration"
                     )
+                } else {
+                    AutoCapturePauseStore.runIfMutationCurrent(
+                        expectedStopGeneration
+                    ) {
+                        val pendingOperationId =
+                            cancelPendingRecovery()
+                        if (pendingOperationId.isNotBlank()) {
+                            AgentOperationStore.cancel(
+                                pendingOperationId,
+                                "explicit_capture_stop"
+                            )
+                        }
+                        CapturePermissionActivity
+                            .finishCurrentForUiDisable()
+                        CaptureRecoveryManager.cancelActive()?.let { result ->
+                            AgentOperationStore.cancel(
+                                result.session.operationId,
+                                "explicit_capture_stop"
+                            )
+                        }
+                        CaptureService.stop(applicationContext)
+                        CaptureStateStore.markStopped()
+                        Log.i(
+                            TAG,
+                            "Capture recovery cancelled by explicit stop. " +
+                                "reason=${
+                                    intent.getStringExtra(
+                                        EXTRA_REASON
+                                    ).orEmpty()
+                                } " +
+                                "stopPauseGeneration=" +
+                                "$expectedStopGeneration"
+                        )
+                    }
                 }
-                CaptureService.stop(applicationContext)
-                CaptureStateStore.markStopped()
-                Log.i(
-                    TAG,
-                    "Capture recovery cancelled by explicit stop. " +
-                        "reason=${intent.getStringExtra(EXTRA_REASON).orEmpty()}"
-                )
             }
 
             ACTION_RETRY_MANAGEMENT -> {
@@ -451,6 +516,90 @@ class AgentService : Service() {
         }
 
         return START_STICKY
+    }
+
+    private fun handleExplicitCaptureRequest(
+        intent: Intent,
+        restart: Boolean
+    ) {
+        val operationId =
+            intent.getStringExtra(EXTRA_OPERATION_ID).orEmpty()
+        val origin = CaptureRequestOrigin.decode(
+            intent.getStringExtra(EXTRA_REQUEST_ORIGIN)
+        )
+        val expectedPauseGeneration = intent.getLongExtra(
+            EXTRA_REQUEST_PAUSE_GENERATION,
+            Long.MIN_VALUE
+        )
+        val currentPauseGeneration =
+            AutoCapturePauseStore.mutationGeneration()
+
+        if (
+            !CaptureRequestSourcePolicy.canProcessServiceRequest(
+                origin = origin,
+                operationPending =
+                    AgentOperationStore.isPending(operationId),
+                expectedPauseGeneration =
+                    expectedPauseGeneration,
+                currentPauseGeneration =
+                    currentPauseGeneration
+            )
+        ) {
+            if (
+                operationId.isNotBlank() &&
+                AgentOperationStore.isPending(operationId)
+            ) {
+                AgentOperationStore.cancel(
+                    operationId,
+                    "capture_request_stale_or_untrusted"
+                )
+            }
+            Log.w(
+                TAG,
+                "Capture request rejected before resume. " +
+                        "origin=${origin.wireValue} " +
+                        "operationId=$operationId " +
+                        "expectedPauseGeneration=" +
+                        "$expectedPauseGeneration " +
+                        "currentPauseGeneration=" +
+                        "$currentPauseGeneration"
+            )
+            return
+        }
+
+        val resumedGeneration =
+            AutoCapturePauseStore.resumeIfMutationCurrent(
+                context = applicationContext,
+                expectedGeneration = expectedPauseGeneration
+            )
+
+        if (resumedGeneration == null) {
+            AgentOperationStore.cancel(
+                operationId,
+                "capture_pause_changed_before_resume"
+            )
+            return
+        }
+
+        val reason = intent.getStringExtra(EXTRA_REASON)
+            .orEmpty()
+            .ifBlank {
+                if (restart) {
+                    "EXPLICIT_CAPTURE_RESTART"
+                } else {
+                    "EXPLICIT_CAPTURE_START"
+                }
+            }
+
+        scheduleRecovery(
+            reason = reason,
+            delayMs = 0L,
+            operationId = operationId,
+            restart = restart,
+            priority = PRIORITY_EXPLICIT,
+            addJitter = false,
+            requestOrigin = origin
+        )
     }
 
     private fun requestHttpServerStart(reason: String) {
@@ -787,7 +936,9 @@ class AgentService : Service() {
         operationId: String = "",
         restart: Boolean = false,
         priority: Int,
-        addJitter: Boolean = true
+        addJitter: Boolean = true,
+        requestOrigin: CaptureRequestOrigin =
+            CaptureRequestOrigin.AUTOMATIC
     ) {
         val explicit = priority >= PRIORITY_EXPLICIT
         val automaticDecision =
@@ -828,9 +979,19 @@ class AgentService : Service() {
         synchronized(scheduleLock) {
             val currentActive = pendingRecoveryJob?.isActive == true
             val currentIsBetter =
-                pendingRecoveryPriority > priority ||
-                        (pendingRecoveryPriority == priority &&
-                                pendingRecoveryDueAtElapsedMs <= dueAt)
+                CaptureRequestSourcePolicy
+                    .shouldKeepPendingRecovery(
+                        pendingPriority =
+                            pendingRecoveryPriority,
+                        incomingPriority = priority,
+                        pendingDueAtElapsedMs =
+                            pendingRecoveryDueAtElapsedMs,
+                        incomingDueAtElapsedMs = dueAt,
+                        pendingOperationId =
+                            pendingRecoveryOperationId,
+                        incomingOperationId = operationId,
+                        incomingExplicit = explicit
+                    )
             val keepCurrent = currentActive && currentIsBetter
 
             if (keepCurrent) {
@@ -881,6 +1042,7 @@ class AgentService : Service() {
                         requestedOperationId = operationId,
                         restart = restart,
                         explicit = explicit,
+                        requestOrigin = requestOrigin,
                         expectedPauseGeneration = pauseGeneration
                     )
                 }
@@ -889,7 +1051,11 @@ class AgentService : Service() {
 
         Log.i(
             TAG,
-            "Recovery scheduled. reason=$reason delay=${totalDelay}ms restart=$restart priority=$priority"
+            "Recovery scheduled. reason=$reason " +
+                    "origin=${requestOrigin.wireValue} " +
+                    "delay=${totalDelay}ms restart=$restart " +
+                    "priority=$priority " +
+                    "pauseGeneration=$pauseGeneration"
         )
     }
 
@@ -898,15 +1064,18 @@ class AgentService : Service() {
         requestedOperationId: String,
         restart: Boolean,
         explicit: Boolean,
+        requestOrigin: CaptureRequestOrigin,
         expectedPauseGeneration: Long
     ) {
         KeepAliveController.acquire(applicationContext)
 
+        val explicitlyStopped =
+            isCaptureExplicitlyStopped()
         if (
             !AutoCapturePauseStore.isMutationCurrent(
                 expectedPauseGeneration
             ) ||
-            isCaptureExplicitlyStopped()
+            explicitlyStopped
         ) {
             if (requestedOperationId.isNotBlank()) {
                 AgentOperationStore.cancel(
@@ -914,7 +1083,9 @@ class AgentService : Service() {
                     "explicit_capture_stop"
                 )
             }
-            CaptureStateStore.markStopped()
+            if (explicitlyStopped) {
+                CaptureStateStore.markStopped()
+            }
             return
         }
 
@@ -929,6 +1100,7 @@ class AgentService : Service() {
                 requestedOperationId = requestedOperationId,
                 restart = restart,
                 explicit = explicit,
+                requestOrigin = requestOrigin,
                 phase = "entry"
             )
         ) {
@@ -1004,7 +1176,8 @@ class AgentService : Service() {
         val beginResult = CaptureRecoveryManager.begin(
             operationId = operationId,
             trigger = reason,
-            explicit = explicit
+            explicit = explicit,
+            requestOrigin = requestOrigin
         )
         val recoverySession = beginResult.session
         if (recoverySession == null) {
@@ -1046,6 +1219,7 @@ class AgentService : Service() {
             streamGeneration = snapshot.streamGeneration,
             trigger = reason,
             explicit = explicit,
+            requestOrigin = requestOrigin.wireValue,
             detail = if (restart) "level=3_restart" else "level=3_recover"
         )
 
@@ -1072,6 +1246,7 @@ class AgentService : Service() {
                 requestedOperationId = operationId,
                 restart = restart,
                 explicit = explicit,
+                requestOrigin = requestOrigin,
                 phase = "before_capture_cleanup"
             )
         ) {
@@ -1126,7 +1301,9 @@ class AgentService : Service() {
                 recoverySession
             )
         ) {
-            CaptureStateStore.markStopped()
+            if (isCaptureExplicitlyStopped()) {
+                CaptureStateStore.markStopped()
+            }
             return
         }
 
@@ -1166,6 +1343,7 @@ class AgentService : Service() {
                 requestedOperationId = operationId,
                 restart = restart,
                 explicit = explicit,
+                requestOrigin = requestOrigin,
                 phase = "before_permission_activity"
             )
         ) {
@@ -1188,10 +1366,31 @@ class AgentService : Service() {
             operationId = operationId,
             recoveryGeneration = recoverySession.recoveryGeneration,
             explicit = explicit,
+            requestOrigin = requestOrigin,
             expectedPauseGeneration = expectedPauseGeneration
         )
 
         if (!opened) {
+            if (
+                !AutoCapturePauseStore.isMutationCurrent(
+                    expectedPauseGeneration
+                ) ||
+                isCaptureExplicitlyStopped()
+            ) {
+                CaptureRecoveryManager.cancel(
+                    operationId,
+                    recoverySession.recoveryGeneration
+                )
+                AgentOperationStore.cancel(
+                    operationId,
+                    "capture_pause_changed_before_activity_launch"
+                )
+                if (isCaptureExplicitlyStopped()) {
+                    CaptureStateStore.markStopped()
+                }
+                return
+            }
+
             val message = "capture_permission_activity_start_failed"
             CaptureStateStore.setError(message)
             failRecovery(
@@ -1210,7 +1409,8 @@ class AgentService : Service() {
             recoveryGeneration = recoverySession.recoveryGeneration,
             streamGeneration = CaptureStateStore.streamGeneration,
             trigger = reason,
-            explicit = explicit
+            explicit = explicit,
+            requestOrigin = requestOrigin.wireValue
         )
 
         verifyCaptureActivityLaunch(recoverySession)
@@ -1276,6 +1476,8 @@ class AgentService : Service() {
             recoveryGeneration = session.recoveryGeneration,
             trigger = session.trigger,
             explicit = session.explicit,
+            requestOrigin =
+                session.requestOrigin.wireValue,
             failure = message,
             retryAfterMs = failure?.retryAfterMs ?: 0L,
             elapsedMs = (
@@ -1299,6 +1501,7 @@ class AgentService : Service() {
         requestedOperationId: String,
         restart: Boolean,
         explicit: Boolean,
+        requestOrigin: CaptureRequestOrigin,
         phase: String
     ): Boolean {
         if (!AppLaunchGuard.isActive()) {
@@ -1333,7 +1536,8 @@ class AgentService : Service() {
             } else {
                 PRIORITY_AUTO
             },
-            addJitter = false
+            addJitter = false,
+            requestOrigin = requestOrigin
         )
 
         return true
@@ -1395,6 +1599,7 @@ class AgentService : Service() {
         operationId: String,
         recoveryGeneration: Long,
         explicit: Boolean,
+        requestOrigin: CaptureRequestOrigin,
         expectedPauseGeneration: Long
     ): Boolean {
         if (AppLaunchGuard.isActive()) {
@@ -1407,22 +1612,43 @@ class AgentService : Service() {
             return false
         }
 
+        if (
+            isCaptureExplicitlyStopped() ||
+            !AutoCapturePauseStore.isMutationCurrent(
+                expectedPauseGeneration
+            )
+        ) {
+            Log.i(
+                TAG,
+                "CapturePermissionActivity launch blocked by stop race. " +
+                        "origin=${requestOrigin.wireValue} " +
+                        "reason=$reason operationId=$operationId"
+            )
+            return false
+        }
+
         val intent = CapturePermissionActivity.createIntent(
             context = this,
             reason = reason,
             operationId = operationId,
             recoveryGeneration = recoveryGeneration,
             explicit = explicit,
+            requestOrigin = requestOrigin,
             pauseGeneration = expectedPauseGeneration
         )
 
         return try {
             Log.w(
                 TAG,
-                "CapturePermissionActivity open. reason=$reason operationId=$operationId"
+                "CapturePermissionActivity open. " +
+                        "origin=${requestOrigin.wireValue} " +
+                        "reason=$reason operationId=$operationId"
             )
-            startActivity(intent)
-            true
+            AutoCapturePauseStore.runIfMutationCurrent(
+                expectedPauseGeneration
+            ) {
+                startActivity(intent)
+            }
         } catch (e: Exception) {
             Log.e(TAG, "CapturePermissionActivity open failed", e)
             false

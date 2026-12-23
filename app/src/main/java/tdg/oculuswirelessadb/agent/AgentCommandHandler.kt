@@ -258,9 +258,15 @@ object AgentCommandHandler {
                 "/command/home" -> handleHome(context)
 
                 "/command/restartCapture" ->
-                    handleRestartCapture(context)
+                    handleRestartCapture(
+                        context,
+                        body
+                    )
                 "/command/startCaptureUi" ->
-                    handleStartCaptureUi(context)
+                    handleStartCaptureUi(
+                        context,
+                        body
+                    )
 
                 "/command/appCommand" ->
                     handleAppCommand(context, body)
@@ -1258,21 +1264,25 @@ object AgentCommandHandler {
             )
 
         if (disableUi) {
-            AutoCapturePauseStore.pauseIndefinitely(
-                context,
-                "APP_STOP_UI_DISABLED"
-            )
+            val stopPauseGeneration =
+                AutoCapturePauseStore.pauseIndefinitely(
+                    context,
+                    "APP_STOP_UI_DISABLED"
+                ) { generation ->
+                    AgentService.cancelCaptureRecovery(
+                        context,
+                        "HTTP_STOP:$packageName",
+                        generation
+                    )
+                }
 
             MainActivity.cancelPendingCaptureWork(
                 "HTTP_STOP:$packageName"
             )
-            AgentService.cancelCaptureRecovery(
-                context,
-                "HTTP_STOP:$packageName"
-            )
             hideAgentUiWithoutLaunchingActivity(
                 context,
-                "HTTP_STOP:$packageName"
+                "HTTP_STOP:$packageName",
+                stopPauseGeneration
             )
         }
 
@@ -1559,24 +1569,27 @@ object AgentCommandHandler {
         )
 
         if (disableUi) {
-            AutoCapturePauseStore.pauseIndefinitely(
-                context,
-                "STOP_ALL_UI_DISABLED"
-            )
+            val stopPauseGeneration =
+                AutoCapturePauseStore.pauseIndefinitely(
+                    context,
+                    "STOP_ALL_UI_DISABLED"
+                ) { generation ->
+                    AgentService.cancelCaptureRecovery(
+                        context,
+                        "STOP_ALL",
+                        generation
+                    )
+                }
             MainActivity.cancelPendingCaptureWork(
                 "STOP_ALL"
             )
-            AgentService.cancelCaptureRecovery(
-                context,
-                "STOP_ALL"
-            )
-
             /*
              * Agent UI task background 처리는 STOP 전송을 늦추지 않도록 Main Looper에 비동기 요청합니다.
              */
             hideAgentUiWithoutLaunchingActivity(
                 context,
-                "HTTP_STOP_ALL"
+                "HTTP_STOP_ALL",
+                stopPauseGeneration
             )
         }
 
@@ -2036,13 +2049,29 @@ object AgentCommandHandler {
      */
     private fun hideAgentUiWithoutLaunchingActivity(
         context: Context,
-        reason: String
+        reason: String,
+        expectedStopGeneration: Long
     ) {
         val expectedUiGeneration =
             agentUiTransitionGeneration
                 .incrementAndGet()
 
         mainHandler.post {
+            if (
+                !AutoCapturePauseStore.isMutationCurrent(
+                    expectedStopGeneration
+                )
+            ) {
+                Log.i(
+                    TAG,
+                    "Stale Agent UI hide suppressed by newer explicit request. " +
+                            "reason=$reason " +
+                            "expectedStopGeneration=" +
+                            "$expectedStopGeneration"
+                )
+                return@post
+            }
+
             if (
                 expectedUiGeneration !=
                 agentUiTransitionGeneration.get()
@@ -2120,8 +2149,35 @@ object AgentCommandHandler {
     }
 
     private fun handleRestartCapture(
-        context: Context
+        context: Context,
+        body: String
     ): AgentCommandResult {
+        val resumeIntent = managerCaptureResumeIntent(body)
+        if (
+            !CaptureRequestSourcePolicy
+                .canProcessManagerCaptureCommand(
+                    manuallyStopped =
+                        AutoCapturePauseStore
+                            .isExplicitlyStopped(
+                                context
+                            ),
+                    explicitlyAllowedByManager =
+                        resumeIntent
+                )
+        ) {
+            Log.i(
+                TAG,
+                "Capture restart blocked by manual stop. " +
+                        "path=/command/restartCapture " +
+                        "explicitResume=$resumeIntent"
+            )
+            return error(
+                "capture_manually_stopped",
+                "Capture remains stopped until an explicit start request",
+                409
+            )
+        }
+
         if (!canOpenCaptureUi(context)) {
             return retryableError(
                 code = "device_asleep",
@@ -2132,15 +2188,43 @@ object AgentCommandHandler {
 
         val operationId = AgentService.requestCaptureRestart(
             context,
-            "HTTP_RESTART_CAPTURE"
+            "HTTP_RESTART_CAPTURE",
+            CaptureRequestOrigin.MANAGER_COMMAND
         )
 
         return accepted(operationId)
     }
 
     private fun handleStartCaptureUi(
-        context: Context
+        context: Context,
+        body: String
     ): AgentCommandResult {
+        val resumeIntent = managerCaptureResumeIntent(body)
+        if (
+            !CaptureRequestSourcePolicy
+                .canProcessManagerCaptureCommand(
+                    manuallyStopped =
+                        AutoCapturePauseStore
+                            .isExplicitlyStopped(
+                                context
+                            ),
+                    explicitlyAllowedByManager =
+                        resumeIntent
+                )
+        ) {
+            Log.i(
+                TAG,
+                "Capture start blocked by manual stop. " +
+                        "path=/command/startCaptureUi " +
+                        "explicitResume=$resumeIntent"
+            )
+            return error(
+                "capture_manually_stopped",
+                "Capture remains stopped until an explicit start request",
+                409
+            )
+        }
+
         if (!canOpenCaptureUi(context)) {
             return retryableError(
                 code = "device_asleep",
@@ -2166,10 +2250,21 @@ object AgentCommandHandler {
 
         val operationId = AgentService.requestCaptureStart(
             context,
-            "HTTP_START_CAPTURE_UI"
+            "HTTP_START_CAPTURE_UI",
+            CaptureRequestOrigin.MANAGER_COMMAND
         )
 
         return accepted(operationId)
+    }
+
+    private fun managerCaptureResumeIntent(
+        body: String
+    ): Boolean {
+        val json = parseBody(body) ?: return false
+        return json.optBoolean(
+            "allowManualStopResume",
+            false
+        )
     }
 
     private fun handleWake(
