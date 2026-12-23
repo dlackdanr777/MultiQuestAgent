@@ -243,6 +243,88 @@ class CaptureRequestSourcePolicyTest {
         )
     }
 
+    @Test
+    fun `capture stop before enqueue keeps original generation`() {
+        val snapshot = CaptureRequestPauseSnapshot(
+            pauseGeneration = 6L,
+            explicitlyStopped = false
+        )
+        val acceptedGeneration =
+            CaptureRequestSourcePolicy
+                .acceptedManagerRequestGeneration(
+                    snapshot = snapshot,
+                    explicitlyAllowedByManager = false
+                )
+
+        assertEquals(6L, acceptedGeneration)
+        assertFalse(
+            CaptureRequestSourcePolicy
+                .canProcessServiceRequest(
+                    origin =
+                        CaptureRequestOrigin.MANAGER_COMMAND,
+                    operationPending = true,
+                    expectedPauseGeneration =
+                        acceptedGeneration!!,
+                    currentPauseGeneration = 7L
+                )
+        )
+    }
+
+    @Test
+    fun `dispatch cannot replace accepted generation with newer stop generation`() {
+        assertEquals(
+            6L,
+            CaptureRequestSourcePolicy
+                .pauseGenerationForDispatch(
+                    acceptedPauseGeneration = 6L,
+                    currentPauseGeneration = 7L
+                )
+        )
+    }
+
+    @Test
+    fun `explicit manager start after stop preserves stopped generation`() {
+        val snapshot = CaptureRequestPauseSnapshot(
+            pauseGeneration = 7L,
+            explicitlyStopped = true
+        )
+        val acceptedGeneration =
+            CaptureRequestSourcePolicy
+                .acceptedManagerRequestGeneration(
+                    snapshot = snapshot,
+                    explicitlyAllowedByManager = true
+                )
+
+        assertEquals(7L, acceptedGeneration)
+        assertTrue(
+            CaptureRequestSourcePolicy
+                .canProcessServiceRequest(
+                    origin =
+                        CaptureRequestOrigin.MANAGER_COMMAND,
+                    operationPending = true,
+                    expectedPauseGeneration =
+                        acceptedGeneration!!,
+                    currentPauseGeneration = 7L
+                )
+        )
+    }
+
+    @Test
+    fun `unmarked manager command at stop has no accepted generation`() {
+        assertEquals(
+            null,
+            CaptureRequestSourcePolicy
+                .acceptedManagerRequestGeneration(
+                    snapshot =
+                        CaptureRequestPauseSnapshot(
+                            pauseGeneration = 7L,
+                            explicitlyStopped = true
+                        ),
+                    explicitlyAllowedByManager = false
+                )
+        )
+    }
+
     private fun canLaunch(
         origin: CaptureRequestOrigin,
         retryTicketCurrent: Boolean,

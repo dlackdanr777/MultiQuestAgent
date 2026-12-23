@@ -20,6 +20,11 @@ internal enum class CaptureRequestOrigin(
     }
 }
 
+internal data class CaptureRequestPauseSnapshot(
+    val pauseGeneration: Long,
+    val explicitlyStopped: Boolean
+)
+
 internal object CaptureRequestSourcePolicy {
     fun canExplicitlyResume(origin: CaptureRequestOrigin): Boolean {
         return origin == CaptureRequestOrigin.LOCAL_UI ||
@@ -106,5 +111,31 @@ internal object CaptureRequestSourcePolicy {
     ): Boolean {
         return !manuallyStopped ||
                 explicitlyAllowedByManager
+    }
+
+    fun acceptedManagerRequestGeneration(
+        snapshot: CaptureRequestPauseSnapshot,
+        explicitlyAllowedByManager: Boolean
+    ): Long? {
+        return if (
+            canProcessManagerCaptureCommand(
+                manuallyStopped =
+                    snapshot.explicitlyStopped,
+                explicitlyAllowedByManager =
+                    explicitlyAllowedByManager
+            )
+        ) {
+            snapshot.pauseGeneration
+        } else {
+            null
+        }
+    }
+
+    fun pauseGenerationForDispatch(
+        acceptedPauseGeneration: Long?,
+        currentPauseGeneration: Long
+    ): Long {
+        return acceptedPauseGeneration
+            ?: currentPauseGeneration
     }
 }

@@ -117,14 +117,17 @@ class AgentService : Service() {
             context: Context,
             reason: String,
             origin: CaptureRequestOrigin =
-                CaptureRequestOrigin.MANAGER_COMMAND
+                CaptureRequestOrigin.MANAGER_COMMAND,
+            acceptedPauseGeneration: Long? = null
         ): String {
             return enqueueCaptureRequest(
                 context = context,
                 action = ACTION_REQUEST_CAPTURE_START,
                 operationType = AgentOperationStore.TYPE_CAPTURE_START,
                 reason = reason,
-                origin = origin
+                origin = origin,
+                acceptedPauseGeneration =
+                    acceptedPauseGeneration
             )
         }
 
@@ -132,14 +135,17 @@ class AgentService : Service() {
             context: Context,
             reason: String,
             origin: CaptureRequestOrigin =
-                CaptureRequestOrigin.MANAGER_COMMAND
+                CaptureRequestOrigin.MANAGER_COMMAND,
+            acceptedPauseGeneration: Long? = null
         ): String {
             return enqueueCaptureRequest(
                 context = context,
                 action = ACTION_REQUEST_CAPTURE_RESTART,
                 operationType = AgentOperationStore.TYPE_CAPTURE_RESTART,
                 reason = reason,
-                origin = origin
+                origin = origin,
+                acceptedPauseGeneration =
+                    acceptedPauseGeneration
             )
         }
 
@@ -181,10 +187,18 @@ class AgentService : Service() {
             action: String,
             operationType: String,
             reason: String,
-            origin: CaptureRequestOrigin
+            origin: CaptureRequestOrigin,
+            acceptedPauseGeneration: Long?
         ): String {
             val requestPauseGeneration =
-                AutoCapturePauseStore.mutationGeneration()
+                CaptureRequestSourcePolicy
+                    .pauseGenerationForDispatch(
+                        acceptedPauseGeneration =
+                            acceptedPauseGeneration,
+                        currentPauseGeneration =
+                            AutoCapturePauseStore
+                                .mutationGeneration()
+                    )
             val operationId = AgentOperationStore.begin(
                 type = operationType,
                 reason = reason

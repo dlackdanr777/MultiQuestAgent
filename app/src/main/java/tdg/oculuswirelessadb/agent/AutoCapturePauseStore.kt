@@ -150,7 +150,26 @@ object AutoCapturePauseStore {
         return pauseUntilMs(context) == Long.MAX_VALUE
     }
 
+    @Synchronized
     fun isExplicitlyStopped(context: Context): Boolean {
+        return isExplicitlyStoppedLocked(context)
+    }
+
+    @Synchronized
+    internal fun captureRequestSnapshot(
+        context: Context
+    ): CaptureRequestPauseSnapshot {
+        return CaptureRequestPauseSnapshot(
+            pauseGeneration =
+                captureMutationGeneration.get(),
+            explicitlyStopped =
+                isExplicitlyStoppedLocked(context)
+        )
+    }
+
+    private fun isExplicitlyStoppedLocked(
+        context: Context
+    ): Boolean {
         if (!isPausedIndefinitely(context)) {
             return false
         }

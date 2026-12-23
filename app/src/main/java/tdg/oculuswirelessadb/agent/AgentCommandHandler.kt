@@ -2153,18 +2153,18 @@ object AgentCommandHandler {
         body: String
     ): AgentCommandResult {
         val resumeIntent = managerCaptureResumeIntent(body)
-        if (
-            !CaptureRequestSourcePolicy
-                .canProcessManagerCaptureCommand(
-                    manuallyStopped =
-                        AutoCapturePauseStore
-                            .isExplicitlyStopped(
-                                context
-                            ),
+        val requestSnapshot =
+            AutoCapturePauseStore.captureRequestSnapshot(
+                context
+            )
+        val acceptedPauseGeneration =
+            CaptureRequestSourcePolicy
+                .acceptedManagerRequestGeneration(
+                    snapshot = requestSnapshot,
                     explicitlyAllowedByManager =
                         resumeIntent
                 )
-        ) {
+        if (acceptedPauseGeneration == null) {
             Log.i(
                 TAG,
                 "Capture restart blocked by manual stop. " +
@@ -2189,7 +2189,8 @@ object AgentCommandHandler {
         val operationId = AgentService.requestCaptureRestart(
             context,
             "HTTP_RESTART_CAPTURE",
-            CaptureRequestOrigin.MANAGER_COMMAND
+            CaptureRequestOrigin.MANAGER_COMMAND,
+            acceptedPauseGeneration
         )
 
         return accepted(operationId)
@@ -2200,18 +2201,18 @@ object AgentCommandHandler {
         body: String
     ): AgentCommandResult {
         val resumeIntent = managerCaptureResumeIntent(body)
-        if (
-            !CaptureRequestSourcePolicy
-                .canProcessManagerCaptureCommand(
-                    manuallyStopped =
-                        AutoCapturePauseStore
-                            .isExplicitlyStopped(
-                                context
-                            ),
+        val requestSnapshot =
+            AutoCapturePauseStore.captureRequestSnapshot(
+                context
+            )
+        val acceptedPauseGeneration =
+            CaptureRequestSourcePolicy
+                .acceptedManagerRequestGeneration(
+                    snapshot = requestSnapshot,
                     explicitlyAllowedByManager =
                         resumeIntent
                 )
-        ) {
+        if (acceptedPauseGeneration == null) {
             Log.i(
                 TAG,
                 "Capture start blocked by manual stop. " +
@@ -2251,7 +2252,8 @@ object AgentCommandHandler {
         val operationId = AgentService.requestCaptureStart(
             context,
             "HTTP_START_CAPTURE_UI",
-            CaptureRequestOrigin.MANAGER_COMMAND
+            CaptureRequestOrigin.MANAGER_COMMAND,
+            acceptedPauseGeneration
         )
 
         return accepted(operationId)
