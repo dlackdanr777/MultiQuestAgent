@@ -19,6 +19,19 @@ class CaptureHealthPolicyTest {
     }
 
     @Test
+    fun `stale encoder frames are healthy while no RTSP client consumes output`() {
+        val healthy = CaptureHealthPolicy.isEncoderHealthy(
+            evidence = evidence(
+                frameAgeMs = 30_000L,
+                rtspClientCount = 0
+            ),
+            maxFrameAgeMs = 20_000L
+        )
+
+        assertTrue(healthy)
+    }
+
+    @Test
     fun `static replay remains transport evidence only`() {
         val healthy = CaptureHealthPolicy.isEncoderHealthy(
             evidence = evidence(

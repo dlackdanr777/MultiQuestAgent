@@ -809,6 +809,8 @@ class AgentService : Service() {
             CaptureStateStore.STATE_RUNNING -> {
                 when {
                     !CaptureService.isServiceAlive -> true
+                    snapshot.rtspClientCount <= 0 &&
+                        snapshot.encodedFrameCount > 0L -> false
                     snapshot.stateDurationMs < RUNNING_GRACE_MS -> false
                     snapshot.frameAgeMs < 0L -> true
                     snapshot.frameAgeMs > STALE_RUNNING_FRAME_MS -> {
@@ -860,6 +862,7 @@ class AgentService : Service() {
             snapshot.state != CaptureStateStore.STATE_RUNNING ||
             snapshot.stateDurationMs < RUNNING_GRACE_MS ||
             snapshot.encodedFrameCount <= 0L ||
+            snapshot.rtspClientCount <= 0 ||
             snapshot.frameAgeMs <= STALE_RUNNING_FRAME_MS
         ) {
             return false

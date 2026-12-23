@@ -215,6 +215,9 @@ class CaptureService : Service() {
     private var inputSurface: Surface? = null
 
     @Volatile
+    private var captureOutputSurfaceAttached = false
+
+    @Volatile
     private var rtspServer: RtspH264TcpServer? = null
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -653,13 +656,19 @@ class CaptureService : Service() {
             val server = RtspH264TcpServer(RTSP_PORT).apply {
                 onClientConnected = { clientId ->
                     if (isCurrentSession(sessionIdentity)) {
-                        handleRtspClientConnected(clientId)
+                        handleRtspClientConnected(
+                            clientId,
+                            sessionIdentity
+                        )
                     }
                 }
 
                 onClientDisconnected = { clientId ->
                     if (isCurrentSession(sessionIdentity)) {
-                        handleRtspClientDisconnected(clientId)
+                        handleRtspClientDisconnected(
+                            clientId,
+                            sessionIdentity
+                        )
                     }
                 }
 
@@ -756,6 +765,7 @@ class CaptureService : Service() {
                 )
 
             virtualDisplay = display
+            captureOutputSurfaceAttached = true
 
             val ip = AgentStatus.currentIpv4(this) ?: "0.0.0.0"
             if (
@@ -857,7 +867,10 @@ class CaptureService : Service() {
         return if (value % 2 == 0) value else value - 1
     }
 
-    private fun handleRtspClientConnected(clientId: Long) {
+    private fun handleRtspClientConnected(
+        clientId: Long,
+        sessionIdentity: CaptureSessionIdentity
+    ) {
         if (isStopping) return
 
         val clientCountAfter: Int
@@ -881,6 +894,10 @@ class CaptureService : Service() {
                 "keyframeJitter=${jitter}ms"
         )
 
+        scheduleCaptureOutputSurfaceSync(
+            sessionIdentity,
+            "rtsp_client_connected"
+        )
         scheduleClientKeyFrameRequest(
             clientId = clientId,
             reason = "rtsp_client_connected_300ms_jittered",
@@ -941,7 +958,10 @@ class CaptureService : Service() {
         }
     }
 
-    private fun handleRtspClientDisconnected(clientId: Long) {
+    private fun handleRtspClientDisconnected(
+        clientId: Long,
+        sessionIdentity: CaptureSessionIdentity
+    ) {
         val clientCountAfter: Int
 
         synchronized(rtspClientLock) {
@@ -963,6 +983,76 @@ class CaptureService : Service() {
 
         if (clientCountAfter <= 0) {
             stopPeriodicKeyFrameRequests()
+            scheduleCaptureOutputSurfaceSync(
+                sessionIdentity,
+                "last_rtsp_client_disconnected"
+            )
+        }
+    }
+
+    private fun hasActiveRtspClient(): Boolean =
+        synchronized(rtspClientLock) {
+            activeRtspClientCount > 0
+        }
+
+    private fun scheduleCaptureOutputSurfaceSync(
+        sessionIdentity: CaptureSessionIdentity,
+        reason: String
+    ) {
+        mainHandler.post {
+            if (
+                isStopping ||
+                !isCurrentSession(sessionIdentity)
+            ) {
+                return@post
+            }
+
+            val shouldAttach =
+                hasActiveRtspClient()
+            if (
+                shouldAttach ==
+                    captureOutputSurfaceAttached
+            ) {
+                return@post
+            }
+
+            val display = virtualDisplay
+            val surface = inputSurface
+            if (
+                display == null ||
+                shouldAttach && surface == null
+            ) {
+                Log.w(
+                    TAG,
+                    "Capture output surface sync deferred. " +
+                        "reason=$reason attach=$shouldAttach"
+                )
+                return@post
+            }
+
+            try {
+                display.setSurface(
+                    if (shouldAttach) {
+                        surface
+                    } else {
+                        null
+                    }
+                )
+                captureOutputSurfaceAttached =
+                    shouldAttach
+                Log.i(
+                    TAG,
+                    "Capture output surface changed. " +
+                        "reason=$reason attach=$shouldAttach"
+                )
+            } catch (e: Exception) {
+                Log.e(
+                    TAG,
+                    "Capture output surface sync failed. " +
+                        "reason=$reason attach=$shouldAttach",
+                    e
+                )
+            }
         }
     }
 
@@ -1054,7 +1144,14 @@ class CaptureService : Service() {
                 val currentEncoder = encoder ?: break
 
                 val index = try {
-                    currentEncoder.dequeueOutputBuffer(bufferInfo, 10_000)
+                    currentEncoder.dequeueOutputBuffer(
+                        bufferInfo,
+                        if (hasActiveRtspClient()) {
+                            10_000L
+                        } else {
+                            100_000L
+                        }
+                    )
                 } catch (e: IllegalStateException) {
                     Log.w(TAG, "MediaCodec is already stopped", e)
                     break
@@ -1081,25 +1178,66 @@ class CaptureService : Service() {
                             break
                         }
 
-                        val outputBuffer = currentEncoder.getOutputBuffer(index)
+                        val isCodecConfig =
+                            (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                        val isKeyFrame =
+                            (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
 
-                        if (outputBuffer != null && bufferInfo.size > 0) {
-                            val isCodecConfig =
-                                (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                        if (
+                            !isCodecConfig &&
+                            !hasActiveRtspClient() &&
+                            CaptureStateStore
+                                .encodedFrameCount > 0L
+                        ) {
+                            try {
+                                currentEncoder.releaseOutputBuffer(
+                                    index,
+                                    false
+                                )
+                            } catch (e: Exception) {
+                                Log.w(
+                                    TAG,
+                                    "releaseOutputBuffer failed",
+                                    e
+                                )
+                                break
+                            }
 
-                            val isKeyFrame =
-                                (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                            if (
+                                (bufferInfo.flags and
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                            ) {
+                                Log.i(TAG, "End of stream")
+                                break
+                            }
+                            continue
+                        }
 
+                        val outputBuffer =
+                            currentEncoder.getOutputBuffer(index)
+
+                        if (
+                            outputBuffer != null &&
+                            bufferInfo.size > 0
+                        ) {
                             outputBuffer.position(bufferInfo.offset)
-                            outputBuffer.limit(bufferInfo.offset + bufferInfo.size)
+                            outputBuffer.limit(
+                                bufferInfo.offset +
+                                    bufferInfo.size
+                            )
 
-                            val bytes = ByteArray(bufferInfo.size)
+                            val bytes =
+                                ByteArray(bufferInfo.size)
                             outputBuffer.get(bytes)
 
                             if (isCodecConfig) {
                                 rtspServer?.setConfigData(bytes)
                             } else {
-                                val pts90k = bufferInfo.presentationTimeUs * 90L / 1000L
+                                val pts90k =
+                                    bufferInfo
+                                        .presentationTimeUs *
+                                        90L /
+                                        1000L
 
                                 rtspServer?.pushAccessUnit(
                                     accessUnit = bytes,
@@ -1110,51 +1248,82 @@ class CaptureService : Service() {
                                 )
 
                                 val frameNumber =
-                                    CaptureStateStore.updateFrameStatus(
-                                        sessionIdentity.streamGeneration
-                                    )
+                                    CaptureStateStore
+                                        .updateFrameStatus(
+                                            sessionIdentity
+                                                .streamGeneration
+                                        )
 
                                 if (frameNumber == 1L) {
-                                    Log.i(TAG, "First encoded frame received")
-                                    updateNotification("송출 중: ${CaptureStateStore.rtspUrl}")
+                                    Log.i(
+                                        TAG,
+                                        "First encoded frame received"
+                                    )
+                                    updateNotification(
+                                        "송출 중: " +
+                                            CaptureStateStore
+                                                .rtspUrl
+                                    )
 
                                     val completion =
-                                        completeFirstFrame(sessionIdentity)
+                                        completeFirstFrame(
+                                            sessionIdentity
+                                        )
                                     if (completion == null) {
                                         Log.i(
                                             TAG,
                                             "First frame completion ignored: " +
-                                                    "stale capture session. " +
-                                                    "operationId=" +
-                                                    sessionIdentity
-                                                        .operationId +
-                                                    " recoveryGeneration=" +
-                                                    sessionIdentity
-                                                        .recoveryGeneration +
-                                                    " streamGeneration=" +
-                                                    sessionIdentity
-                                                        .streamGeneration
+                                                "stale capture session. " +
+                                                "operationId=" +
+                                                sessionIdentity
+                                                    .operationId +
+                                                " recoveryGeneration=" +
+                                                sessionIdentity
+                                                    .recoveryGeneration +
+                                                " streamGeneration=" +
+                                                sessionIdentity
+                                                    .streamGeneration
                                         )
                                         break
                                     }
 
-                                    CaptureRecoveryDiagnostics.record(
-                                        context = this,
-                                        event = "completed",
-                                        operationId = completion.operationId,
-                                        recoveryGeneration =
-                                            completion.recoveryGeneration,
-                                        streamGeneration =
-                                            sessionIdentity.streamGeneration,
-                                        trigger = completion.startReason,
-                                        explicit = completion.explicit,
-                                        firstFrame = true,
-                                        elapsedMs = completion.elapsedMs
-                                    )
+                                    CaptureRecoveryDiagnostics
+                                        .record(
+                                            context = this,
+                                            event = "completed",
+                                            operationId =
+                                                completion
+                                                    .operationId,
+                                            recoveryGeneration =
+                                                completion
+                                                    .recoveryGeneration,
+                                            streamGeneration =
+                                                sessionIdentity
+                                                    .streamGeneration,
+                                            trigger =
+                                                completion
+                                                    .startReason,
+                                            explicit =
+                                                completion
+                                                    .explicit,
+                                            firstFrame = true,
+                                            elapsedMs =
+                                                completion
+                                                    .elapsedMs
+                                        )
 
                                     mainHandler.postDelayed({
-                                        requestKeyFrame("first_frame_after_encoder_output")
-                                    }, 500L + deviceJitterMs(300L))
+                                        requestKeyFrame(
+                                            "first_frame_after_encoder_output"
+                                        )
+                                    }, 500L +
+                                        deviceJitterMs(300L))
+                                    if (!hasActiveRtspClient()) {
+                                        scheduleCaptureOutputSurfaceSync(
+                                            sessionIdentity,
+                                            "first_frame_without_rtsp_client"
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1565,6 +1734,7 @@ class CaptureService : Service() {
 
         val display = virtualDisplay
         virtualDisplay = null
+        captureOutputSurfaceAttached = false
 
         try {
             display?.release()

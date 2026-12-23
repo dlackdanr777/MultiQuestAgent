@@ -14,11 +14,20 @@ internal object CaptureHealthPolicy {
         evidence: CaptureHealthEvidence,
         maxFrameAgeMs: Long
     ): Boolean {
-        // Client presence and static replay are transport evidence,
-        // not proof that the encoder is producing new frames.
-        return evidence.serviceAlive &&
-            evidence.streamRunning &&
-            evidence.encodedFrameCount > 0L &&
-            evidence.frameAgeMs in 0..maxFrameAgeMs
+        if (
+            !evidence.serviceAlive ||
+            !evidence.streamRunning ||
+            evidence.encodedFrameCount <= 0L ||
+            evidence.frameAgeMs < 0L
+        ) {
+            return false
+        }
+
+        if (evidence.rtspClientCount <= 0) {
+            return true
+        }
+
+        return evidence.frameAgeMs <=
+            maxFrameAgeMs
     }
 }
