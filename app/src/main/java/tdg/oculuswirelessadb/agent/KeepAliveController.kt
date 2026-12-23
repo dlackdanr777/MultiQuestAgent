@@ -5,7 +5,17 @@ import android.content.Context
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
+
+internal data class KeepAliveLockSnapshot(
+    val valid: Boolean,
+    val sampledAtElapsedMs: Long,
+    val sampleAgeMs: Long,
+    val enabled: Boolean,
+    val cpuWakeLockHeld: Boolean,
+    val wifiLockHeld: Boolean
+)
 
 object KeepAliveController {
 
@@ -26,6 +36,10 @@ object KeepAliveController {
     var isWifiLockHeld: Boolean = false
         private set
 
+    private var cpuWakeLockStateValid = true
+    private var wifiLockStateValid = true
+    private var lastLockSampleAtElapsedMs = -1L
+
     /**
      * 화면을 강제로 켜는 기능이 아니라 CPU와 Wi-Fi 연결을 유지합니다.
      */
@@ -40,6 +54,7 @@ object KeepAliveController {
         isEnabled =
             isCpuWakeLockHeld ||
                     isWifiLockHeld
+        recordLockSample()
 
         Log.i(
             TAG,
@@ -53,6 +68,7 @@ object KeepAliveController {
         try {
             if (cpuWakeLock?.isHeld == true) {
                 isCpuWakeLockHeld = true
+                cpuWakeLockStateValid = true
                 return
             }
 
@@ -71,9 +87,11 @@ object KeepAliveController {
 
             isCpuWakeLockHeld =
                 cpuWakeLock?.isHeld == true
+            cpuWakeLockStateValid = true
         } catch (e: Exception) {
             cpuWakeLock = null
             isCpuWakeLockHeld = false
+            cpuWakeLockStateValid = false
             Log.e(TAG, "CPU wake lock acquire failed", e)
         }
     }
@@ -82,6 +100,7 @@ object KeepAliveController {
         try {
             if (wifiLock?.isHeld == true) {
                 isWifiLockHeld = true
+                wifiLockStateValid = true
                 return
             }
 
@@ -108,9 +127,11 @@ object KeepAliveController {
 
             isWifiLockHeld =
                 wifiLock?.isHeld == true
+            wifiLockStateValid = true
         } catch (e: Exception) {
             wifiLock = null
             isWifiLockHeld = false
+            wifiLockStateValid = false
             Log.e(TAG, "Wi-Fi lock acquire failed", e)
         }
     }
@@ -123,7 +144,9 @@ object KeepAliveController {
                     lock.release()
                 }
             }
+            cpuWakeLockStateValid = true
         } catch (e: Exception) {
+            cpuWakeLockStateValid = false
             Log.e(TAG, "CPU wake lock release failed", e)
         } finally {
             cpuWakeLock = null
@@ -136,7 +159,9 @@ object KeepAliveController {
                     lock.release()
                 }
             }
+            wifiLockStateValid = true
         } catch (e: Exception) {
+            wifiLockStateValid = false
             Log.e(TAG, "Wi-Fi lock release failed", e)
         } finally {
             wifiLock = null
@@ -144,6 +169,67 @@ object KeepAliveController {
         }
 
         isEnabled = false
+        recordLockSample()
         Log.i(TAG, "KeepAlive released")
+    }
+
+    @Synchronized
+    internal fun sample(): KeepAliveLockSnapshot {
+        if (cpuWakeLockStateValid) {
+            try {
+                isCpuWakeLockHeld =
+                    cpuWakeLock?.isHeld == true
+            } catch (e: Exception) {
+                isCpuWakeLockHeld = false
+                cpuWakeLockStateValid = false
+                Log.w(TAG, "CPU wake lock sample failed", e)
+            }
+        } else {
+            isCpuWakeLockHeld = false
+        }
+
+        if (wifiLockStateValid) {
+            try {
+                isWifiLockHeld =
+                    wifiLock?.isHeld == true
+            } catch (e: Exception) {
+                isWifiLockHeld = false
+                wifiLockStateValid = false
+                Log.w(TAG, "Wi-Fi lock sample failed", e)
+            }
+        } else {
+            isWifiLockHeld = false
+        }
+
+        isEnabled =
+            isCpuWakeLockHeld ||
+                isWifiLockHeld
+        recordLockSample()
+
+        val now = SystemClock.elapsedRealtime()
+        return KeepAliveLockSnapshot(
+            valid =
+                cpuWakeLockStateValid &&
+                    wifiLockStateValid,
+            sampledAtElapsedMs =
+                lastLockSampleAtElapsedMs,
+            sampleAgeMs =
+                if (lastLockSampleAtElapsedMs < 0L) {
+                    -1L
+                } else {
+                    (
+                        now -
+                            lastLockSampleAtElapsedMs
+                    ).coerceAtLeast(0L)
+                },
+            enabled = isEnabled,
+            cpuWakeLockHeld = isCpuWakeLockHeld,
+            wifiLockHeld = isWifiLockHeld
+        )
+    }
+
+    private fun recordLockSample() {
+        lastLockSampleAtElapsedMs =
+            SystemClock.elapsedRealtime()
     }
 }

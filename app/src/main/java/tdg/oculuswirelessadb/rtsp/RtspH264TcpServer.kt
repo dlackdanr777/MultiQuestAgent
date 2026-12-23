@@ -33,8 +33,8 @@ class RtspH264TcpServer(private val port: Int) {
     private val keyframeCache = RtspH264KeyframeCache()
     private val transmissionLock = Any()
 
-    var onClientConnected: (() -> Unit)? = null
-    var onClientDisconnected: (() -> Unit)? = null
+    var onClientConnected: ((Long) -> Unit)? = null
+    var onClientDisconnected: ((Long) -> Unit)? = null
     var onStaticKeyframeReplayed: (() -> Unit)? = null
 
     @Volatile
@@ -54,6 +54,8 @@ class RtspH264TcpServer(private val port: Int) {
 
     @Volatile
     private var lastAccessUnitAtNs: Long = 0L
+
+    private var nextClientId: Long = 0L
 
     fun start() {
         stop()
@@ -84,7 +86,10 @@ class RtspH264TcpServer(private val port: Int) {
                             "New TCP socket connected: ${clientSocket.inetAddress.hostAddress}"
                         )
 
-                        val client = RtspClient(clientSocket)
+                        val client = RtspClient(
+                            clientSocket,
+                            ++nextClientId
+                        )
                         clients.add(client)
                         updateClientCount()
 
@@ -420,7 +425,12 @@ class RtspH264TcpServer(private val port: Int) {
         return sps to pps
     }
 
-    private inner class RtspClient(private val socket: Socket) {
+    private inner class RtspClient(
+        private val socket: Socket,
+        private val clientId: Long
+    ) {
+
+        private val lifecycleLock = Any()
 
         @Volatile
         var isPlaying: Boolean = false
@@ -672,8 +682,9 @@ class RtspH264TcpServer(private val port: Int) {
         }
 
         private fun handlePlay(cseq: String) {
-            isPlaying = true
-            updateClientCount()
+            if (!beginPlay()) {
+                return
+            }
 
             var timestamp: Long
             var startSeq: Int
@@ -694,6 +705,9 @@ class RtspH264TcpServer(private val port: Int) {
                     )
                 )
 
+                if (closed || !isPlaying) {
+                    return
+                }
                 val cachedKeyframe =
                     keyframeCache.snapshot()
                 if (cachedKeyframe != null) {
@@ -708,7 +722,7 @@ class RtspH264TcpServer(private val port: Int) {
                             "session=$sessionId " +
                             "nals=${cachedKeyframe.size}"
                     )
-                    cachedKeyframeReplayed = true
+                    cachedKeyframeReplayed = !closed
                 } else {
                     sps?.let {
                         sendNal(
@@ -727,10 +741,8 @@ class RtspH264TcpServer(private val port: Int) {
                 }
             }
 
-            if (!playNotified) {
-                playNotified = true
-                onClientConnected?.invoke()
-            }
+            notifyConnectedIfNeeded()
+
             if (cachedKeyframeReplayed) {
                 onStaticKeyframeReplayed?.invoke()
             }
@@ -739,6 +751,51 @@ class RtspH264TcpServer(private val port: Int) {
                 TAG,
                 "PLAY accepted. session=$sessionId seq=$startSeq rtptime=$timestamp"
             )
+        }
+
+        private fun beginPlay(): Boolean =
+            synchronized(lifecycleLock) {
+                val transition =
+                    RtspClientLifecyclePolicy.beginPlay(
+                        lifecycleState()
+                    )
+                applyLifecycleState(transition.state)
+                if (transition.accepted) {
+                    updateClientCount()
+                }
+                transition.accepted
+            }
+
+        private fun notifyConnectedIfNeeded() {
+            synchronized(lifecycleLock) {
+                val transition =
+                    RtspClientLifecyclePolicy.notifyConnected(
+                        lifecycleState()
+                    )
+                applyLifecycleState(transition.state)
+
+                if (
+                    transition.callback ==
+                    RtspClientLifecycleCallback.CONNECTED
+                ) {
+                    onClientConnected?.invoke(clientId)
+                }
+            }
+        }
+
+        private fun lifecycleState() =
+            RtspClientLifecycleState(
+                isPlaying = isPlaying,
+                isClosed = closed,
+                isConnectNotified = playNotified
+            )
+
+        private fun applyLifecycleState(
+            state: RtspClientLifecycleState
+        ) {
+            isPlaying = state.isPlaying
+            closed = state.isClosed
+            playNotified = state.isConnectNotified
         }
 
         private fun handleGetParameter(cseq: String) {
@@ -903,28 +960,32 @@ class RtspH264TcpServer(private val port: Int) {
 
         @Synchronized
         fun close() {
-            if (closed) {
-                return
+            synchronized(lifecycleLock) {
+                val transition =
+                    RtspClientLifecyclePolicy.close(
+                        lifecycleState()
+                    )
+                if (!transition.accepted) {
+                    return
+                }
+                applyLifecycleState(transition.state)
+
+                try {
+                    socket.close()
+                } catch (_: Exception) {
+                }
+
+                updateClientCount()
+
+                if (
+                    transition.callback ==
+                    RtspClientLifecycleCallback.DISCONNECTED
+                ) {
+                    onClientDisconnected?.invoke(clientId)
+                }
+
+                Log.i(TAG, "RTSP client closed. session=$sessionId")
             }
-
-            val shouldNotifyDisconnect = playNotified
-
-            playNotified = false
-            isPlaying = false
-            closed = true
-
-            try {
-                socket.close()
-            } catch (_: Exception) {
-            }
-
-            updateClientCount()
-
-            if (shouldNotifyDisconnect) {
-                onClientDisconnected?.invoke()
-            }
-
-            Log.i(TAG, "RTSP client closed. session=$sessionId")
         }
     }
 

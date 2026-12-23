@@ -41,7 +41,6 @@ import tdg.oculuswirelessadb.agent.CaptureRecoveryDiagnostics
 import tdg.oculuswirelessadb.agent.CaptureRecoveryManager
 import tdg.oculuswirelessadb.rtsp.RtspH264TcpServer
 import java.util.concurrent.Executors
-import kotlin.math.max
 
 class CaptureService : Service() {
 
@@ -267,11 +266,15 @@ class CaptureService : Service() {
 
     @Volatile
     private var activeRtspClientCount = 0
+    private val connectedRtspClientIds =
+        mutableSetOf<Long>()
 
     @Volatile
     private var lastKeyFrameRequestAtMs = 0L
 
     private var keyFrameRequestJob: Job? = null
+    private val pendingRtspKeyframeRequests =
+        PendingRtspKeyframeRequests<Runnable>()
 
     override fun onCreate() {
         super.onCreate()
@@ -643,18 +646,24 @@ class CaptureService : Service() {
             resetRtspClientTracking()
 
             val server = RtspH264TcpServer(RTSP_PORT).apply {
-                onClientConnected = {
-                    handleRtspClientConnected()
+                onClientConnected = { clientId ->
+                    if (isCurrentSession(sessionIdentity)) {
+                        handleRtspClientConnected(clientId)
+                    }
                 }
 
-                onClientDisconnected = {
-                    handleRtspClientDisconnected()
+                onClientDisconnected = { clientId ->
+                    if (isCurrentSession(sessionIdentity)) {
+                        handleRtspClientDisconnected(clientId)
+                    }
                 }
 
                 onStaticKeyframeReplayed = {
-                    CaptureStateStore.recordStaticFrameReplay(
-                        sessionIdentity.streamGeneration
-                    )
+                    if (isCurrentSession(sessionIdentity)) {
+                        CaptureStateStore.recordStaticFrameReplay(
+                            sessionIdentity.streamGeneration
+                        )
+                    }
                 }
 
                 start()
@@ -842,14 +851,17 @@ class CaptureService : Service() {
         return if (value % 2 == 0) value else value - 1
     }
 
-    private fun handleRtspClientConnected() {
+    private fun handleRtspClientConnected(clientId: Long) {
         if (isStopping) return
 
         val clientCountAfter: Int
 
         synchronized(rtspClientLock) {
-            activeRtspClientCount += 1
-            clientCountAfter = activeRtspClientCount
+            connectedRtspClientIds.add(clientId)
+            activeRtspClientCount =
+                connectedRtspClientIds.size
+            clientCountAfter =
+                activeRtspClientCount
         }
 
         CaptureStateStore.updateRtspClientCount(clientCountAfter)
@@ -858,43 +870,117 @@ class CaptureService : Service() {
 
         Log.i(
             TAG,
-            "RTSP client connected. activeClients=$clientCountAfter, keyframeJitter=${jitter}ms"
+            "RTSP client connected. " +
+                "clientId=$clientId activeClients=$clientCountAfter, " +
+                "keyframeJitter=${jitter}ms"
         )
 
-        mainHandler.postDelayed({
-            requestKeyFrame("rtsp_client_connected_300ms_jittered")
-        }, 300L + jitter)
-
-        mainHandler.postDelayed({
-            requestKeyFrame("rtsp_client_connected_1200ms_jittered")
-        }, 1200L + jitter)
-
-        mainHandler.postDelayed({
-            requestKeyFrame("rtsp_client_connected_2200ms_jittered")
-        }, 2200L + jitter)
+        scheduleClientKeyFrameRequest(
+            clientId = clientId,
+            reason = "rtsp_client_connected_300ms_jittered",
+            delayMs = 300L + jitter
+        )
+        scheduleClientKeyFrameRequest(
+            clientId = clientId,
+            reason = "rtsp_client_connected_1200ms_jittered",
+            delayMs = 1200L + jitter
+        )
+        scheduleClientKeyFrameRequest(
+            clientId = clientId,
+            reason = "rtsp_client_connected_2200ms_jittered",
+            delayMs = 2200L + jitter
+        )
 
         startPeriodicKeyFrameRequests()
     }
 
-    private fun handleRtspClientDisconnected() {
+    private fun scheduleClientKeyFrameRequest(
+        clientId: Long,
+        reason: String,
+        delayMs: Long
+    ) {
+        lateinit var request: Runnable
+        request = Runnable {
+            if (
+                !pendingRtspKeyframeRequests.consume(
+                    clientId,
+                    request
+                )
+            ) {
+                return@Runnable
+            }
+
+            val hasClient = synchronized(rtspClientLock) {
+                clientId in connectedRtspClientIds
+            }
+            if (!hasClient || isStopping) {
+                return@Runnable
+            }
+
+            requestKeyFrame(reason)
+        }
+
+        synchronized(rtspClientLock) {
+            if (
+                isStopping ||
+                clientId !in connectedRtspClientIds
+            ) {
+                return
+            }
+            pendingRtspKeyframeRequests.add(
+                clientId,
+                request
+            )
+            mainHandler.postDelayed(request, delayMs)
+        }
+    }
+
+    private fun handleRtspClientDisconnected(clientId: Long) {
         val clientCountAfter: Int
 
         synchronized(rtspClientLock) {
-            activeRtspClientCount = max(0, activeRtspClientCount - 1)
-            clientCountAfter = activeRtspClientCount
+            connectedRtspClientIds.remove(clientId)
+            activeRtspClientCount =
+                connectedRtspClientIds.size
+            clientCountAfter =
+                activeRtspClientCount
         }
 
         CaptureStateStore.updateRtspClientCount(clientCountAfter)
+        cancelDelayedClientKeyFrameRequests(clientId)
 
-        Log.i(TAG, "RTSP client disconnected. activeClients=$clientCountAfter")
+        Log.i(
+            TAG,
+            "RTSP client disconnected. " +
+                "clientId=$clientId activeClients=$clientCountAfter"
+        )
 
         if (clientCountAfter <= 0) {
             stopPeriodicKeyFrameRequests()
         }
     }
 
+    private fun cancelDelayedClientKeyFrameRequests(clientId: Long) {
+        pendingRtspKeyframeRequests
+            .cancelClient(clientId)
+            .forEach { request ->
+                mainHandler.removeCallbacks(request)
+            }
+    }
+
+    private fun cancelAllDelayedKeyFrameRequests() {
+        pendingRtspKeyframeRequests
+            .cancelAll()
+            .forEach { request ->
+                mainHandler.removeCallbacks(request)
+            }
+    }
+
     private fun resetRtspClientTracking() {
+        cancelAllDelayedKeyFrameRequests()
+
         synchronized(rtspClientLock) {
+            connectedRtspClientIds.clear()
             activeRtspClientCount = 0
         }
 
@@ -1317,8 +1403,10 @@ class CaptureService : Service() {
         )
 
         stopPeriodicKeyFrameRequests()
+        cancelAllDelayedKeyFrameRequests()
 
         synchronized(rtspClientLock) {
+            connectedRtspClientIds.clear()
             activeRtspClientCount = 0
         }
 
@@ -1585,6 +1673,12 @@ class CaptureService : Service() {
         pendingStopRequest = null
 
         stopPeriodicKeyFrameRequests()
+        cancelAllDelayedKeyFrameRequests()
+        synchronized(rtspClientLock) {
+            connectedRtspClientIds.clear()
+            activeRtspClientCount = 0
+        }
+        CaptureStateStore.updateRtspClientCount(0)
 
         try {
             cleanupCaptureResources(stopProjection = true)

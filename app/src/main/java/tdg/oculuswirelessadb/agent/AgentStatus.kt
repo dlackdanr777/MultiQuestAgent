@@ -29,7 +29,16 @@ object AgentStatus {
         val level: Int,
         val charging: Boolean,
         val chargingStatus: String,
-        val temperatureTenthsC: Int
+        val temperatureTenthsC: Int,
+        val valid: Boolean,
+        val sampledAtElapsedMs: Long
+    )
+
+    private data class PowerSnapshot(
+        val interactive: Boolean,
+        val deviceIdle: Boolean,
+        val valid: Boolean,
+        val sampledAtElapsedMs: Long
     )
 
     private data class ThermalSnapshot(
@@ -39,13 +48,17 @@ object AgentStatus {
     )
 
     private val cacheLock = Any()
+    private val batterySampleHistory =
+        BatterySampleHistory()
 
-    private var batteryCachedAtElapsedMs = 0L
+    private var batteryCachedAtElapsedMs = -1L
     private var cachedBattery = BatterySnapshot(
         level = -1,
         charging = false,
         chargingStatus = "Unknown",
-        temperatureTenthsC = -1
+        temperatureTenthsC = -1,
+        valid = false,
+        sampledAtElapsedMs = -1L
     )
 
     private var thermalCachedAtElapsedMs = 0L
@@ -145,6 +158,14 @@ object AgentStatus {
         val battery = batterySnapshot(appContext)
         val thermal = thermalSnapshot(appContext)
         val power = powerSnapshot(appContext)
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        val powerEvents =
+            AgentPowerEventStore.snapshot(nowElapsedMs)
+        val keepAlive = KeepAliveController.sample()
+        val batterySamples =
+            batterySampleHistory.snapshot()
+        val batteryTrend =
+            BatteryTrendPolicy.evaluate(batterySamples)
 
         val rtspUrl =
             AgentRtspEndpointPolicy.currentUrl(
@@ -194,9 +215,88 @@ object AgentStatus {
             .put("chargingStatus", battery.chargingStatus)
             .put("temperature", battery.temperatureTenthsC)
             .put("batteryTemperatureC", temperatureC)
+            .put("batterySampleValid", battery.valid)
+            .put(
+                "batterySampleAtElapsedMs",
+                battery.sampledAtElapsedMs
+            )
+            .put(
+                "batterySampleAgeMs",
+                sampleAgeMs(
+                    nowElapsedMs,
+                    battery.sampledAtElapsedMs
+                )
+            )
+            .put(
+                "batteryTrend",
+                batteryTrendJson(
+                    batterySamples.size,
+                    batteryTrend
+                )
+            )
 
-            .put("interactive", power.first)
-            .put("deviceIdle", power.second)
+            .put("interactive", power.interactive)
+            .put("deviceIdle", power.deviceIdle)
+            .put("powerSampleValid", power.valid)
+            .put(
+                "powerSampleAtElapsedMs",
+                power.sampledAtElapsedMs
+            )
+            .put(
+                "powerSampleAgeMs",
+                sampleAgeMs(
+                    nowElapsedMs,
+                    power.sampledAtElapsedMs
+                )
+            )
+            .put(
+                "lastScreenEvent",
+                powerEvents.lastScreenEvent.event
+            )
+            .put(
+                "lastScreenEventAtElapsedMs",
+                powerEvents.lastScreenEvent.atElapsedMs
+            )
+            .put(
+                "lastScreenEventAgeMs",
+                powerEvents.lastScreenEvent.ageMs
+            )
+            .put(
+                "lastDeviceIdleEvent",
+                powerEvents.lastDeviceIdleEvent.event
+            )
+            .put(
+                "lastDeviceIdleEventAtElapsedMs",
+                powerEvents.lastDeviceIdleEvent.atElapsedMs
+            )
+            .put(
+                "lastDeviceIdleEventAgeMs",
+                powerEvents.lastDeviceIdleEvent.ageMs
+            )
+            .put(
+                "lastPowerEvent",
+                powerEvents.lastPowerEvent.event
+            )
+            .put(
+                "lastPowerEventAtElapsedMs",
+                powerEvents.lastPowerEvent.atElapsedMs
+            )
+            .put(
+                "lastPowerEventAgeMs",
+                powerEvents.lastPowerEvent.ageMs
+            )
+            .put(
+                "lastScreenPowerEvent",
+                powerEvents.lastScreenPowerEvent.event
+            )
+            .put(
+                "lastScreenPowerEventAtElapsedMs",
+                powerEvents.lastScreenPowerEvent.atElapsedMs
+            )
+            .put(
+                "lastScreenPowerEventAgeMs",
+                powerEvents.lastScreenPowerEvent.ageMs
+            )
             .put("deviceUptimeMs", SystemClock.elapsedRealtime())
             .put("managementServerReady", management.httpState == AgentManagementState.HTTP_READY)
             .put("managementServerState", management.httpState)
@@ -249,9 +349,27 @@ object AgentStatus {
             .put("captureRecovery", CaptureRecoveryManager.statusJson())
             .put("autoCapturePause", AutoCapturePauseStore.toJson(appContext))
 
-            .put("keepAliveEnabled", KeepAliveController.isEnabled)
-            .put("cpuWakeLockHeld", KeepAliveController.isCpuWakeLockHeld)
-            .put("wifiLockHeld", KeepAliveController.isWifiLockHeld)
+            .put("keepAliveEnabled", keepAlive.enabled)
+            .put(
+                "keepAliveSampleValid",
+                keepAlive.valid
+            )
+            .put(
+                "keepAliveSampleAtElapsedMs",
+                keepAlive.sampledAtElapsedMs
+            )
+            .put(
+                "keepAliveSampleAgeMs",
+                keepAlive.sampleAgeMs
+            )
+            .put(
+                "cpuWakeLockHeld",
+                keepAlive.cpuWakeLockHeld
+            )
+            .put(
+                "wifiLockHeld",
+                keepAlive.wifiLockHeld
+            )
 
             .put("appLaunchGuard", AppLaunchGuard.toJson())
             .put("lastApp", LastLaunchedAppStore.toDebugJson(appContext))
@@ -272,7 +390,10 @@ object AgentStatus {
         val now = SystemClock.elapsedRealtime()
 
         synchronized(cacheLock) {
-            if (now - batteryCachedAtElapsedMs < BATTERY_CACHE_MS) {
+            if (
+                batteryCachedAtElapsedMs >= 0L &&
+                now - batteryCachedAtElapsedMs < BATTERY_CACHE_MS
+            ) {
                 return cachedBattery
             }
         }
@@ -284,7 +405,14 @@ object AgentStatus {
             )
 
             if (intent == null) {
-                BatterySnapshot(-1, false, "Unknown", -1)
+                BatterySnapshot(
+                    level = -1,
+                    charging = false,
+                    chargingStatus = "Unknown",
+                    temperatureTenthsC = -1,
+                    valid = false,
+                    sampledAtElapsedMs = now
+                )
             } else {
                 val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
                 val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
@@ -319,17 +447,39 @@ object AgentStatus {
                     temperatureTenthsC = intent.getIntExtra(
                         BatteryManager.EXTRA_TEMPERATURE,
                         -1
-                    )
+                    ),
+                    valid = percentage in 0..100,
+                    sampledAtElapsedMs = now
                 )
             }
         } catch (e: Exception) {
             Log.w(TAG, "batterySnapshot failed", e)
-            BatterySnapshot(-1, false, "Unknown", -1)
+            BatterySnapshot(
+                level = -1,
+                charging = false,
+                chargingStatus = "Unknown",
+                temperatureTenthsC = -1,
+                valid = false,
+                sampledAtElapsedMs = now
+            )
         }
 
         synchronized(cacheLock) {
             cachedBattery = snapshot
             batteryCachedAtElapsedMs = now
+        }
+
+        if (snapshot.valid) {
+            batterySampleHistory.add(
+                BatterySample(
+                    sampledAtElapsedMs =
+                        snapshot.sampledAtElapsedMs,
+                    level = snapshot.level,
+                    charging = snapshot.charging,
+                    chargingStatus =
+                        snapshot.chargingStatus
+                )
+            )
         }
 
         return snapshot
@@ -382,7 +532,9 @@ object AgentStatus {
         return snapshot
     }
 
-    private fun powerSnapshot(context: Context): Pair<Boolean, Boolean> {
+    private fun powerSnapshot(context: Context): PowerSnapshot {
+        val sampledAtElapsedMs =
+            SystemClock.elapsedRealtime()
         return try {
             val powerManager =
                 context.getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -390,10 +542,67 @@ object AgentStatus {
             val idle = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
                     powerManager.isDeviceIdleMode
 
-            powerManager.isInteractive to idle
-        } catch (_: Exception) {
-            false to false
+            PowerSnapshot(
+                interactive = powerManager.isInteractive,
+                deviceIdle = idle,
+                valid = true,
+                sampledAtElapsedMs = sampledAtElapsedMs
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "powerSnapshot failed", e)
+            PowerSnapshot(
+                interactive = false,
+                deviceIdle = false,
+                valid = false,
+                sampledAtElapsedMs = sampledAtElapsedMs
+            )
         }
+    }
+
+    private fun batteryTrendJson(
+        sampleCount: Int,
+        trend: BatteryTrendObservation
+    ): JSONObject {
+        return JSONObject()
+            .put("state", trend.state.name)
+            .put("sampleCount", sampleCount)
+            .put(
+                "sampleCapacity",
+                batterySampleHistory.capacity
+            )
+            .put(
+                "oldestSampleAtElapsedMs",
+                trend.oldestSampleAtElapsedMs
+            )
+            .put(
+                "newestSampleAtElapsedMs",
+                trend.newestSampleAtElapsedMs
+            )
+            .put("durationMs", trend.durationMs)
+            .put("levelChange", trend.levelChange)
+            .put(
+                "levelChangePerHour",
+                trend.levelChangePerHour
+                    ?: JSONObject.NULL
+            )
+            .put(
+                "estimatedTimeToBoundaryMs",
+                trend.estimatedTimeToBoundaryMs
+                    ?: JSONObject.NULL
+            )
+    }
+
+    private fun sampleAgeMs(
+        nowElapsedMs: Long,
+        sampledAtElapsedMs: Long
+    ): Long {
+        if (sampledAtElapsedMs < 0L) {
+            return -1L
+        }
+        return (
+            nowElapsedMs -
+                sampledAtElapsedMs
+        ).coerceAtLeast(0L)
     }
 
     private fun thermalStatusName(status: Int): String {

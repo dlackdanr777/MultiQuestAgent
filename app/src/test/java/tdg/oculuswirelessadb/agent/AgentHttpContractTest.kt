@@ -47,4 +47,23 @@ class AgentHttpContractTest {
             )
         )
     }
+
+    @Test
+    fun `observation evidence remains optional`() {
+        setOf(
+            "powerSampleValid",
+            "powerSampleAgeMs",
+            "lastScreenPowerEvent",
+            "keepAliveSampleAgeMs",
+            "batterySampleValid",
+            "batteryTrend"
+        ).forEach { field ->
+            assertFalse(
+                "$field must remain optional",
+                AgentHttpContract
+                    .requiredStatusFields
+                    .contains(field)
+            )
+        }
+    }
 }

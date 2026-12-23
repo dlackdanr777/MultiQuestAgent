@@ -221,6 +221,10 @@ class AgentService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
+                    AgentPowerEventStore.recordScreen(
+                        "SCREEN_OFF",
+                        SystemClock.elapsedRealtime()
+                    )
                     Log.i(TAG, "화면 꺼짐 감지 - 캡처를 즉시 끊지 않고 상태를 보존합니다")
                     KeepAliveController.acquire(applicationContext)
 
@@ -235,6 +239,10 @@ class AgentService : Service() {
                 }
 
                 Intent.ACTION_SCREEN_ON -> {
+                    AgentPowerEventStore.recordScreen(
+                        "SCREEN_ON",
+                        SystemClock.elapsedRealtime()
+                    )
                     Log.i(TAG, "화면 켜짐 감지 - 캡처 상태 확인 예약")
                     KeepAliveController.acquire(applicationContext)
                     scheduleRecovery(
@@ -247,8 +255,33 @@ class AgentService : Service() {
                 PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
                     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
 
-                    val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                    if (pm.isDeviceIdleMode) {
+                    val idle = try {
+                        val pm =
+                            getSystemService(Context.POWER_SERVICE)
+                                as PowerManager
+                        pm.isDeviceIdleMode
+                    } catch (e: Exception) {
+                        AgentPowerEventStore.recordDeviceIdle(
+                            "DEVICE_IDLE_SAMPLE_FAILED",
+                            SystemClock.elapsedRealtime()
+                        )
+                        Log.w(
+                            TAG,
+                            "Device-idle event state sample failed",
+                            e
+                        )
+                        return
+                    }
+
+                    AgentPowerEventStore.recordDeviceIdle(
+                        if (idle) {
+                            "DEVICE_IDLE_ENTER"
+                        } else {
+                            "DEVICE_IDLE_EXIT"
+                        },
+                        SystemClock.elapsedRealtime()
+                    )
+                    if (idle) {
                         Log.i(TAG, "딥슬립 진입 감지 - 세션을 강제로 끊지 않습니다")
                     } else {
                         Log.i(TAG, "딥슬립 해제 감지 - 캡처 상태 확인 예약")
@@ -258,6 +291,41 @@ class AgentService : Service() {
                             priority = PRIORITY_EVENT
                         )
                     }
+                }
+
+                Intent.ACTION_POWER_CONNECTED -> {
+                    AgentPowerEventStore.recordPower(
+                        "POWER_CONNECTED",
+                        SystemClock.elapsedRealtime()
+                    )
+                }
+
+                Intent.ACTION_POWER_DISCONNECTED -> {
+                    AgentPowerEventStore.recordPower(
+                        "POWER_DISCONNECTED",
+                        SystemClock.elapsedRealtime()
+                    )
+                }
+
+                Intent.ACTION_BATTERY_LOW -> {
+                    AgentPowerEventStore.recordPower(
+                        "BATTERY_LOW",
+                        SystemClock.elapsedRealtime()
+                    )
+                }
+
+                Intent.ACTION_BATTERY_OKAY -> {
+                    AgentPowerEventStore.recordPower(
+                        "BATTERY_OKAY",
+                        SystemClock.elapsedRealtime()
+                    )
+                }
+
+                PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> {
+                    AgentPowerEventStore.recordPower(
+                        "POWER_SAVE_MODE_CHANGED",
+                        SystemClock.elapsedRealtime()
+                    )
                 }
             }
         }
@@ -604,13 +672,22 @@ class AgentService : Service() {
 
     private fun isCaptureHealthy(): Boolean {
         val snapshot = CaptureStateStore.snapshot()
-        return CaptureService.isServiceAlive &&
-                snapshot.state == CaptureStateStore.STATE_RUNNING &&
-                snapshot.encodedFrameCount > 0L &&
-                (
-                    snapshot.frameAgeMs
-                        in 0..STALE_RUNNING_FRAME_MS
-                    )
+        return CaptureHealthPolicy.isEncoderHealthy(
+            evidence = CaptureHealthEvidence(
+                serviceAlive = CaptureService.isServiceAlive,
+                streamRunning =
+                    snapshot.state ==
+                        CaptureStateStore.STATE_RUNNING,
+                encodedFrameCount =
+                    snapshot.encodedFrameCount,
+                frameAgeMs = snapshot.frameAgeMs,
+                rtspClientCount =
+                    snapshot.rtspClientCount,
+                staticFrameReplayAgeMs =
+                    snapshot.staticFrameReplayAgeMs
+            ),
+            maxFrameAgeMs = STALE_RUNNING_FRAME_MS
+        )
     }
 
     private fun attemptTransportRepair(): Boolean {
@@ -1817,6 +1894,11 @@ class AgentService : Service() {
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_POWER_CONNECTED)
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
+            addAction(Intent.ACTION_BATTERY_LOW)
+            addAction(Intent.ACTION_BATTERY_OKAY)
+            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
             }
