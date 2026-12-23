@@ -22,6 +22,7 @@ internal enum class CaptureRequestOrigin(
 
 internal data class CaptureRequestPauseSnapshot(
     val pauseGeneration: Long,
+    val captureIntentSessionId: String,
     val explicitlyStopped: Boolean
 )
 
@@ -115,7 +116,9 @@ internal object CaptureRequestSourcePolicy {
 
     fun acceptedManagerRequestGeneration(
         snapshot: CaptureRequestPauseSnapshot,
-        explicitlyAllowedByManager: Boolean
+        explicitlyAllowedByManager: Boolean,
+        expectedCaptureIntentSessionId: String? = null,
+        expectedCaptureIntentRevision: Long? = null
     ): Long? {
         return if (
             canProcessManagerCaptureCommand(
@@ -123,12 +126,48 @@ internal object CaptureRequestSourcePolicy {
                     snapshot.explicitlyStopped,
                 explicitlyAllowedByManager =
                     explicitlyAllowedByManager
+            ) &&
+            isExpectedCaptureIntentCurrent(
+                snapshot = snapshot,
+                expectedCaptureIntentSessionId =
+                    expectedCaptureIntentSessionId,
+                expectedCaptureIntentRevision =
+                    expectedCaptureIntentRevision
             )
         ) {
             snapshot.pauseGeneration
         } else {
             null
         }
+    }
+
+    private fun isExpectedCaptureIntentCurrent(
+        snapshot: CaptureRequestPauseSnapshot,
+        expectedCaptureIntentSessionId: String?,
+        expectedCaptureIntentRevision: Long?
+    ): Boolean {
+        val hasExpectedSession =
+            !expectedCaptureIntentSessionId.isNullOrBlank()
+        val hasExpectedRevision =
+            expectedCaptureIntentRevision != null
+
+        if (
+            !hasExpectedSession &&
+            !hasExpectedRevision
+        ) {
+            return !snapshot.explicitlyStopped
+        }
+        if (
+            !hasExpectedSession ||
+            !hasExpectedRevision
+        ) {
+            return false
+        }
+
+        return snapshot.captureIntentSessionId ==
+                expectedCaptureIntentSessionId &&
+                snapshot.pauseGeneration ==
+                expectedCaptureIntentRevision
     }
 
     fun pauseGenerationForDispatch(

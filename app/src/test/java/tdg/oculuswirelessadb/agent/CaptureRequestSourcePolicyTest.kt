@@ -247,6 +247,7 @@ class CaptureRequestSourcePolicyTest {
     fun `capture stop before enqueue keeps original generation`() {
         val snapshot = CaptureRequestPauseSnapshot(
             pauseGeneration = 6L,
+            captureIntentSessionId = "session-1",
             explicitlyStopped = false
         )
         val acceptedGeneration =
@@ -286,13 +287,17 @@ class CaptureRequestSourcePolicyTest {
     fun `explicit manager start after stop preserves stopped generation`() {
         val snapshot = CaptureRequestPauseSnapshot(
             pauseGeneration = 7L,
+            captureIntentSessionId = "session-1",
             explicitlyStopped = true
         )
         val acceptedGeneration =
             CaptureRequestSourcePolicy
                 .acceptedManagerRequestGeneration(
                     snapshot = snapshot,
-                    explicitlyAllowedByManager = true
+                    explicitlyAllowedByManager = true,
+                    expectedCaptureIntentSessionId =
+                        "session-1",
+                    expectedCaptureIntentRevision = 7L
                 )
 
         assertEquals(7L, acceptedGeneration)
@@ -318,9 +323,61 @@ class CaptureRequestSourcePolicyTest {
                     snapshot =
                         CaptureRequestPauseSnapshot(
                             pauseGeneration = 7L,
+                            captureIntentSessionId =
+                                "session-1",
                             explicitlyStopped = true
                         ),
                     explicitlyAllowedByManager = false
+                )
+        )
+    }
+
+    @Test
+    fun `delayed manager request with stale capture session is rejected`() {
+        val snapshot = CaptureRequestPauseSnapshot(
+            pauseGeneration = 8L,
+            captureIntentSessionId = "session-2",
+            explicitlyStopped = true
+        )
+
+        assertEquals(
+            null,
+            CaptureRequestSourcePolicy
+                .acceptedManagerRequestGeneration(
+                    snapshot = snapshot,
+                    explicitlyAllowedByManager = true,
+                    expectedCaptureIntentSessionId =
+                        "session-1",
+                    expectedCaptureIntentRevision = 7L
+                )
+        )
+        assertEquals(
+            null,
+            CaptureRequestSourcePolicy
+                .acceptedManagerRequestGeneration(
+                    snapshot = snapshot,
+                    explicitlyAllowedByManager = true,
+                    expectedCaptureIntentSessionId =
+                        "session-2",
+                    expectedCaptureIntentRevision = 7L
+                )
+        )
+    }
+
+    @Test
+    fun `old manager without session cannot resume current stop`() {
+        assertEquals(
+            null,
+            CaptureRequestSourcePolicy
+                .acceptedManagerRequestGeneration(
+                    snapshot =
+                        CaptureRequestPauseSnapshot(
+                            pauseGeneration = 8L,
+                            captureIntentSessionId =
+                                "session-2",
+                            explicitlyStopped = true
+                        ),
+                    explicitlyAllowedByManager = true
                 )
         )
     }

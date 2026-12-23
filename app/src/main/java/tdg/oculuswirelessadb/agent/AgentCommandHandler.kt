@@ -2152,7 +2152,8 @@ object AgentCommandHandler {
         context: Context,
         body: String
     ): AgentCommandResult {
-        val resumeIntent = managerCaptureResumeIntent(body)
+        val commandIntent =
+            managerCaptureResumeIntent(body)
         val requestSnapshot =
             AutoCapturePauseStore.captureRequestSnapshot(
                 context
@@ -2162,14 +2163,26 @@ object AgentCommandHandler {
                 .acceptedManagerRequestGeneration(
                     snapshot = requestSnapshot,
                     explicitlyAllowedByManager =
-                        resumeIntent
+                        commandIntent
+                            .allowManualStopResume,
+                    expectedCaptureIntentSessionId =
+                        commandIntent
+                            .expectedCaptureIntentSessionId,
+                    expectedCaptureIntentRevision =
+                        commandIntent
+                            .expectedCaptureIntentRevision
                 )
         if (acceptedPauseGeneration == null) {
             Log.i(
                 TAG,
                 "Capture restart blocked by manual stop. " +
                         "path=/command/restartCapture " +
-                        "explicitResume=$resumeIntent"
+                        "explicitResume=" +
+                        "${commandIntent.allowManualStopResume} " +
+                        "expectedSession=" +
+                        "${commandIntent.expectedCaptureIntentSessionId} " +
+                        "expectedRevision=" +
+                        "${commandIntent.expectedCaptureIntentRevision}"
             )
             return error(
                 "capture_manually_stopped",
@@ -2200,7 +2213,8 @@ object AgentCommandHandler {
         context: Context,
         body: String
     ): AgentCommandResult {
-        val resumeIntent = managerCaptureResumeIntent(body)
+        val commandIntent =
+            managerCaptureResumeIntent(body)
         val requestSnapshot =
             AutoCapturePauseStore.captureRequestSnapshot(
                 context
@@ -2210,14 +2224,26 @@ object AgentCommandHandler {
                 .acceptedManagerRequestGeneration(
                     snapshot = requestSnapshot,
                     explicitlyAllowedByManager =
-                        resumeIntent
+                        commandIntent
+                            .allowManualStopResume,
+                    expectedCaptureIntentSessionId =
+                        commandIntent
+                            .expectedCaptureIntentSessionId,
+                    expectedCaptureIntentRevision =
+                        commandIntent
+                            .expectedCaptureIntentRevision
                 )
         if (acceptedPauseGeneration == null) {
             Log.i(
                 TAG,
                 "Capture start blocked by manual stop. " +
                         "path=/command/startCaptureUi " +
-                        "explicitResume=$resumeIntent"
+                        "explicitResume=" +
+                        "${commandIntent.allowManualStopResume} " +
+                        "expectedSession=" +
+                        "${commandIntent.expectedCaptureIntentSessionId} " +
+                        "expectedRevision=" +
+                        "${commandIntent.expectedCaptureIntentRevision}"
             )
             return error(
                 "capture_manually_stopped",
@@ -2261,13 +2287,41 @@ object AgentCommandHandler {
 
     private fun managerCaptureResumeIntent(
         body: String
-    ): Boolean {
-        val json = parseBody(body) ?: return false
-        return json.optBoolean(
-            "allowManualStopResume",
-            false
+    ): ManagerCaptureCommandIntent {
+        val json = parseBody(body)
+            ?: return ManagerCaptureCommandIntent()
+        return ManagerCaptureCommandIntent(
+            allowManualStopResume =
+                json.optBoolean(
+                    "allowManualStopResume",
+                    false
+                ),
+            expectedCaptureIntentSessionId =
+                json.optString(
+                    "expectedCaptureIntentSessionId",
+                    ""
+                ).trim(),
+            expectedCaptureIntentRevision =
+                if (
+                    json.has(
+                        "expectedCaptureIntentRevision"
+                    )
+                ) {
+                    json.optLong(
+                        "expectedCaptureIntentRevision",
+                        Long.MIN_VALUE
+                    )
+                } else {
+                    null
+                }
         )
     }
+
+    private data class ManagerCaptureCommandIntent(
+        val allowManualStopResume: Boolean = false,
+        val expectedCaptureIntentSessionId: String = "",
+        val expectedCaptureIntentRevision: Long? = null
+    )
 
     private fun handleWake(
         context: Context,

@@ -3,6 +3,7 @@ package tdg.oculuswirelessadb.agent
 import android.content.Context
 import android.util.Log
 import org.json.JSONObject
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
 object AutoCapturePauseStore {
@@ -12,6 +13,8 @@ object AutoCapturePauseStore {
 
     private const val KEY_PAUSE_UNTIL = "pauseUntilMs"
     private const val KEY_REASON = "reason"
+    private val captureIntentSessionId =
+        UUID.randomUUID().toString()
     private val captureMutationGeneration = AtomicLong(0L)
 
     @Synchronized
@@ -162,6 +165,8 @@ object AutoCapturePauseStore {
         return CaptureRequestPauseSnapshot(
             pauseGeneration =
                 captureMutationGeneration.get(),
+            captureIntentSessionId =
+                captureIntentSessionId,
             explicitlyStopped =
                 isExplicitlyStoppedLocked(context)
         )
@@ -223,6 +228,14 @@ object AutoCapturePauseStore {
             .put("paused", isPaused(context))
             .put("indefinite", until == Long.MAX_VALUE)
             .put("reason", reason(context))
+            .put(
+                "captureIntentSessionId",
+                captureIntentSessionId
+            )
+            .put(
+                "captureIntentRevision",
+                captureMutationGeneration.get()
+            )
             .put("pauseUntilMs", until)
             .put("remainingMs", remainingMs(context))
     }
