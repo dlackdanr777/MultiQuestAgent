@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.math.BigInteger
 
 class CaptureRequestSourcePolicyTest {
     @Test
@@ -156,6 +157,42 @@ class CaptureRequestSourcePolicyTest {
                 expectedPauseGeneration = 3L,
                 currentPauseGeneration = 4L
             )
+        )
+    }
+
+    @Test
+    fun `stopped capture does not enqueue redundant cleanup before restart`() {
+        assertFalse(
+            CaptureRequestSourcePolicy
+                .shouldStopCaptureBeforeStart(
+                    serviceAlive = false,
+                    cleanupInProgress = false,
+                    captureState = "STOPPED"
+                )
+        )
+        assertFalse(
+            CaptureRequestSourcePolicy
+                .shouldStopCaptureBeforeStart(
+                    serviceAlive = false,
+                    cleanupInProgress = false,
+                    captureState = "IDLE"
+                )
+        )
+        assertTrue(
+            CaptureRequestSourcePolicy
+                .shouldStopCaptureBeforeStart(
+                    serviceAlive = true,
+                    cleanupInProgress = false,
+                    captureState = "RUNNING"
+                )
+        )
+        assertTrue(
+            CaptureRequestSourcePolicy
+                .shouldStopCaptureBeforeStart(
+                    serviceAlive = false,
+                    cleanupInProgress = true,
+                    captureState = "STOPPED"
+                )
         )
     }
 
@@ -380,6 +417,139 @@ class CaptureRequestSourcePolicyTest {
                     explicitlyAllowedByManager = true
                 )
         )
+    }
+
+    @Test
+    fun `manager intent parser accepts only complete nonnegative integer contract`() {
+        val valid =
+            buildManagerCaptureCommandIntent(
+                bodyValid = true,
+                allowManualStopResume = true,
+                hasExpectedCaptureIntentSessionId = true,
+                expectedCaptureIntentSessionId =
+                    " session-7 ",
+                hasExpectedCaptureIntentRevision = true,
+                expectedCaptureIntentRevision = 12L
+            )
+        assertTrue(valid.captureIntentContractValid)
+        assertEquals(
+            "session-7",
+            valid.expectedCaptureIntentSessionId
+        )
+        assertEquals(
+            12L,
+            valid.expectedCaptureIntentRevision
+        )
+
+        listOf(
+            "12",
+            null,
+            -1L,
+            12.0,
+            true,
+            BigInteger("9223372036854775808")
+        ).forEach { revision ->
+            assertFalse(
+                buildManagerCaptureCommandIntent(
+                    bodyValid = true,
+                    allowManualStopResume = true,
+                    hasExpectedCaptureIntentSessionId =
+                        true,
+                    expectedCaptureIntentSessionId =
+                        "session-7",
+                    hasExpectedCaptureIntentRevision =
+                        true,
+                    expectedCaptureIntentRevision =
+                        revision
+                ).captureIntentContractValid
+            )
+        }
+    }
+
+    @Test
+    fun `partial or malformed intent cannot authorize explicit resume`() {
+        listOf(
+            buildManagerCaptureCommandIntent(
+                bodyValid = true,
+                allowManualStopResume = true,
+                hasExpectedCaptureIntentSessionId =
+                    true,
+                expectedCaptureIntentSessionId =
+                    "session-7",
+                hasExpectedCaptureIntentRevision =
+                    false,
+                expectedCaptureIntentRevision = null
+            ),
+            buildManagerCaptureCommandIntent(
+                bodyValid = true,
+                allowManualStopResume = true,
+                hasExpectedCaptureIntentSessionId =
+                    false,
+                expectedCaptureIntentSessionId = null,
+                hasExpectedCaptureIntentRevision =
+                    true,
+                expectedCaptureIntentRevision = 12L
+            ),
+            buildManagerCaptureCommandIntent(
+                bodyValid = false,
+                allowManualStopResume = true,
+                hasExpectedCaptureIntentSessionId =
+                    false,
+                expectedCaptureIntentSessionId = null,
+                hasExpectedCaptureIntentRevision =
+                    false,
+                expectedCaptureIntentRevision = null
+            )
+        ).forEach { intent ->
+            assertEquals(
+                null,
+                CaptureRequestSourcePolicy
+                    .acceptedManagerRequestGeneration(
+                        snapshot =
+                            CaptureRequestPauseSnapshot(
+                                pauseGeneration = 12L,
+                                captureIntentSessionId =
+                                    "session-7",
+                                explicitlyStopped = true
+                            ),
+                        explicitlyAllowedByManager =
+                            intent
+                                .allowManualStopResume,
+                        expectedCaptureIntentSessionId =
+                            intent
+                                .expectedCaptureIntentSessionId,
+                        expectedCaptureIntentRevision =
+                            intent
+                                .expectedCaptureIntentRevision,
+                        captureIntentContractValid =
+                            intent
+                                .captureIntentContractValid
+                    )
+            )
+        }
+    }
+
+    @Test
+    fun `auto pause status snapshot keeps one revision observation`() {
+        val snapshot =
+            AutoCapturePausePolicy
+                .createStatusSnapshot(
+                    pauseUntilMs =
+                        Long.MAX_VALUE,
+                    reason = "MANUAL_STOP",
+                    captureIntentSessionId =
+                        "session-7",
+                    captureIntentRevision = 12L,
+                    nowMs = 5_000L
+                )
+
+        assertTrue(snapshot.paused)
+        assertTrue(snapshot.indefinite)
+        assertEquals("MANUAL_STOP", snapshot.reason)
+        assertEquals("session-7", snapshot.captureIntentSessionId)
+        assertEquals(12L, snapshot.captureIntentRevision)
+        assertEquals(Long.MAX_VALUE, snapshot.pauseUntilMs)
+        assertEquals(Long.MAX_VALUE, snapshot.remainingMs)
     }
 
     private fun canLaunch(

@@ -2170,7 +2170,10 @@ object AgentCommandHandler {
                             .expectedCaptureIntentSessionId,
                     expectedCaptureIntentRevision =
                         commandIntent
-                            .expectedCaptureIntentRevision
+                            .expectedCaptureIntentRevision,
+                    captureIntentContractValid =
+                        commandIntent
+                            .captureIntentContractValid
                 )
         if (acceptedPauseGeneration == null) {
             Log.i(
@@ -2231,7 +2234,10 @@ object AgentCommandHandler {
                             .expectedCaptureIntentSessionId,
                     expectedCaptureIntentRevision =
                         commandIntent
-                            .expectedCaptureIntentRevision
+                            .expectedCaptureIntentRevision,
+                    captureIntentContractValid =
+                        commandIntent
+                            .captureIntentContractValid
                 )
         if (acceptedPauseGeneration == null) {
             Log.i(
@@ -2289,39 +2295,39 @@ object AgentCommandHandler {
         body: String
     ): ManagerCaptureCommandIntent {
         val json = parseBody(body)
-            ?: return ManagerCaptureCommandIntent()
-        return ManagerCaptureCommandIntent(
+            ?: return buildManagerCaptureCommandIntent(
+                bodyValid = false,
+                allowManualStopResume = false,
+                hasExpectedCaptureIntentSessionId = false,
+                expectedCaptureIntentSessionId = null,
+                hasExpectedCaptureIntentRevision = false,
+                expectedCaptureIntentRevision = null
+            )
+        return buildManagerCaptureCommandIntent(
+            bodyValid = true,
             allowManualStopResume =
                 json.optBoolean(
                     "allowManualStopResume",
                     false
                 ),
+            hasExpectedCaptureIntentSessionId =
+                json.has(
+                    "expectedCaptureIntentSessionId"
+                ),
             expectedCaptureIntentSessionId =
-                json.optString(
-                    "expectedCaptureIntentSessionId",
-                    ""
-                ).trim(),
+                json.opt(
+                    "expectedCaptureIntentSessionId"
+                ),
+            hasExpectedCaptureIntentRevision =
+                json.has(
+                    "expectedCaptureIntentRevision"
+                ),
             expectedCaptureIntentRevision =
-                if (
-                    json.has(
-                        "expectedCaptureIntentRevision"
-                    )
-                ) {
-                    json.optLong(
-                        "expectedCaptureIntentRevision",
-                        Long.MIN_VALUE
-                    )
-                } else {
-                    null
-                }
+                json.opt(
+                    "expectedCaptureIntentRevision"
+                )
         )
     }
-
-    private data class ManagerCaptureCommandIntent(
-        val allowManualStopResume: Boolean = false,
-        val expectedCaptureIntentSessionId: String = "",
-        val expectedCaptureIntentRevision: Long? = null
-    )
 
     private fun handleWake(
         context: Context,

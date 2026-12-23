@@ -1119,8 +1119,6 @@ class MainActivity : AppCompatActivity() {
             "manual_stop"
         )
         CapturePermissionActivity.finishCurrentForUiDisable()
-        CaptureService.stop(this)
-        CaptureStateStore.markStopped()
     }
 
     /**

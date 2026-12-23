@@ -493,7 +493,6 @@ class AgentService : Service() {
                                 "explicit_capture_stop"
                             )
                         }
-                        CaptureService.stop(applicationContext)
                         CaptureStateStore.markStopped()
                         Log.i(
                             TAG,
@@ -815,9 +814,9 @@ class AgentService : Service() {
                     snapshot.frameAgeMs > STALE_RUNNING_FRAME_MS -> {
                         snapshot.streamGeneration !=
                                 lastTransportRepairStreamGeneration ||
-                                SystemClock.elapsedRealtime() -
-                                lastTransportRepairAtElapsedMs >=
-                                TRANSPORT_REPAIR_VERIFY_MS
+                            SystemClock.elapsedRealtime() -
+                            lastTransportRepairAtElapsedMs >=
+                            TRANSPORT_REPAIR_VERIFY_MS
                     }
                     else -> false
                 }
@@ -1285,12 +1284,14 @@ class AgentService : Service() {
         }
 
         if (
-            CaptureService.isServiceAlive ||
-            CaptureService.isCleanupInProgress ||
-            snapshot.state == CaptureStateStore.STATE_RUNNING ||
-            snapshot.state == CaptureStateStore.STATE_STARTING ||
-            snapshot.state == CaptureStateStore.STATE_WAITING_PERMISSION ||
-            restart
+            CaptureRequestSourcePolicy
+                .shouldStopCaptureBeforeStart(
+                    serviceAlive =
+                        CaptureService.isServiceAlive,
+                    cleanupInProgress =
+                        CaptureService.isCleanupInProgress,
+                    captureState = snapshot.state
+                )
         ) {
             CaptureStateStore.markFrozen("recovery:$reason")
             CaptureService.stop(applicationContext)

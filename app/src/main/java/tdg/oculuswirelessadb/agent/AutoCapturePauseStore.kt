@@ -6,6 +6,16 @@ import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
+internal data class AutoCapturePauseStatusSnapshot(
+    val paused: Boolean,
+    val indefinite: Boolean,
+    val reason: String,
+    val captureIntentSessionId: String,
+    val captureIntentRevision: Long,
+    val pauseUntilMs: Long,
+    val remainingMs: Long
+)
+
 object AutoCapturePauseStore {
 
     private const val TAG = "MQ-AutoPause"
@@ -221,27 +231,86 @@ object AutoCapturePauseStore {
                 ).coerceAtLeast(0L)
     }
 
+    @Synchronized
     fun toJson(context: Context): JSONObject {
-        val until = pauseUntilMs(context)
+        val prefs =
+            context.applicationContext
+                .getSharedPreferences(
+                    PREFS,
+                    Context.MODE_PRIVATE
+                )
+        val snapshot =
+            AutoCapturePausePolicy.createStatusSnapshot(
+                pauseUntilMs =
+                    prefs.getLong(KEY_PAUSE_UNTIL, 0L),
+                reason =
+                    prefs.getString(
+                        KEY_REASON,
+                        ""
+                    ).orEmpty(),
+                captureIntentSessionId =
+                    captureIntentSessionId,
+                captureIntentRevision =
+                    captureMutationGeneration.get(),
+                nowMs =
+                    System.currentTimeMillis()
+            )
 
         return JSONObject()
-            .put("paused", isPaused(context))
-            .put("indefinite", until == Long.MAX_VALUE)
-            .put("reason", reason(context))
+            .put("paused", snapshot.paused)
+            .put("indefinite", snapshot.indefinite)
+            .put("reason", snapshot.reason)
             .put(
                 "captureIntentSessionId",
-                captureIntentSessionId
+                snapshot.captureIntentSessionId
             )
             .put(
                 "captureIntentRevision",
-                captureMutationGeneration.get()
+                snapshot.captureIntentRevision
             )
-            .put("pauseUntilMs", until)
-            .put("remainingMs", remainingMs(context))
+            .put(
+                "pauseUntilMs",
+                snapshot.pauseUntilMs
+            )
+            .put(
+                "remainingMs",
+                snapshot.remainingMs
+            )
     }
 }
 
 internal object AutoCapturePausePolicy {
+    fun createStatusSnapshot(
+        pauseUntilMs: Long,
+        reason: String,
+        captureIntentSessionId: String,
+        captureIntentRevision: Long,
+        nowMs: Long
+    ): AutoCapturePauseStatusSnapshot {
+        val indefinite =
+            pauseUntilMs == Long.MAX_VALUE
+        val paused =
+            indefinite ||
+                    pauseUntilMs > nowMs
+        return AutoCapturePauseStatusSnapshot(
+            paused = paused,
+            indefinite = indefinite,
+            reason = reason,
+            captureIntentSessionId =
+                captureIntentSessionId,
+            captureIntentRevision =
+                captureIntentRevision,
+            pauseUntilMs = pauseUntilMs,
+            remainingMs =
+                if (indefinite) {
+                    Long.MAX_VALUE
+                } else {
+                    (pauseUntilMs - nowMs)
+                        .coerceAtLeast(0L)
+                }
+        )
+    }
+
     fun mergePauseUntil(
         currentPauseUntilMs: Long,
         requestedPauseUntilMs: Long

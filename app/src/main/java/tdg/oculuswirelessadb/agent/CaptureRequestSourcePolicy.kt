@@ -1,5 +1,80 @@
 package tdg.oculuswirelessadb.agent
 
+import java.math.BigInteger
+
+internal data class ManagerCaptureCommandIntent(
+    val allowManualStopResume: Boolean = false,
+    val expectedCaptureIntentSessionId: String? = null,
+    val expectedCaptureIntentRevision: Long? = null,
+    val captureIntentContractValid: Boolean = true
+)
+
+internal fun buildManagerCaptureCommandIntent(
+    bodyValid: Boolean,
+    allowManualStopResume: Boolean,
+    hasExpectedCaptureIntentSessionId: Boolean,
+    expectedCaptureIntentSessionId: Any?,
+    hasExpectedCaptureIntentRevision: Boolean,
+    expectedCaptureIntentRevision: Any?
+): ManagerCaptureCommandIntent {
+    if (!bodyValid) {
+        return ManagerCaptureCommandIntent(
+            captureIntentContractValid = false
+        )
+    }
+
+    val hasContractField =
+        hasExpectedCaptureIntentSessionId ||
+                hasExpectedCaptureIntentRevision
+    if (!hasContractField) {
+        return ManagerCaptureCommandIntent(
+            allowManualStopResume =
+                allowManualStopResume
+        )
+    }
+
+    val sessionId =
+        (expectedCaptureIntentSessionId as? String)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+    val revision =
+        readNonNegativeLong(
+            expectedCaptureIntentRevision
+        )
+    val valid =
+        hasExpectedCaptureIntentSessionId &&
+                hasExpectedCaptureIntentRevision &&
+                sessionId != null &&
+                revision != null
+    return ManagerCaptureCommandIntent(
+        allowManualStopResume =
+            allowManualStopResume,
+        expectedCaptureIntentSessionId =
+            sessionId,
+        expectedCaptureIntentRevision =
+            revision,
+        captureIntentContractValid = valid
+    )
+}
+
+private fun readNonNegativeLong(value: Any?): Long? {
+    val parsed =
+        when (value) {
+            is Byte -> value.toLong()
+            is Short -> value.toLong()
+            is Int -> value.toLong()
+            is Long -> value
+            is BigInteger ->
+                try {
+                    value.longValueExact()
+                } catch (_: ArithmeticException) {
+                    null
+                }
+            else -> null
+        }
+    return parsed?.takeIf { it >= 0L }
+}
+
 internal enum class CaptureRequestOrigin(
     val wireValue: String
 ) {
@@ -30,6 +105,18 @@ internal object CaptureRequestSourcePolicy {
     fun canExplicitlyResume(origin: CaptureRequestOrigin): Boolean {
         return origin == CaptureRequestOrigin.LOCAL_UI ||
                 origin == CaptureRequestOrigin.MANAGER_COMMAND
+    }
+
+    fun shouldStopCaptureBeforeStart(
+        serviceAlive: Boolean,
+        cleanupInProgress: Boolean,
+        captureState: String
+    ): Boolean {
+        return serviceAlive ||
+                cleanupInProgress ||
+                captureState == "RUNNING" ||
+                captureState == "STARTING" ||
+                captureState == "WAITING_PERMISSION"
     }
 
     fun canProcessServiceRequest(
@@ -118,9 +205,11 @@ internal object CaptureRequestSourcePolicy {
         snapshot: CaptureRequestPauseSnapshot,
         explicitlyAllowedByManager: Boolean,
         expectedCaptureIntentSessionId: String? = null,
-        expectedCaptureIntentRevision: Long? = null
+        expectedCaptureIntentRevision: Long? = null,
+        captureIntentContractValid: Boolean = true
     ): Long? {
         return if (
+            captureIntentContractValid &&
             canProcessManagerCaptureCommand(
                 manuallyStopped =
                     snapshot.explicitlyStopped,

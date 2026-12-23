@@ -603,8 +603,13 @@ class CaptureService : Service() {
             val projectionManager =
                 getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
 
-            val mediaProjection = projectionManager.getMediaProjection(resultCode, data)
-                ?: throw IllegalStateException("MediaProjection 획득 실패")
+            val mediaProjection =
+                projectionManager.getMediaProjection(
+                    resultCode,
+                    data
+                ) ?: throw IllegalStateException(
+                    "MediaProjection 획득 실패"
+                )
 
             projection = mediaProjection
 
@@ -738,16 +743,17 @@ class CaptureService : Service() {
             encoder = codec
             inputSurface = surface
 
-            val display = mediaProjection.createVirtualDisplay(
-                "MultiQuest",
-                config.width,
-                config.height,
-                resources.displayMetrics.densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                surface,
-                null,
-                null
-            )
+            val display =
+                mediaProjection.createVirtualDisplay(
+                    "MultiQuest",
+                    config.width,
+                    config.height,
+                    resources.displayMetrics.densityDpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    surface,
+                    null,
+                    null
+                )
 
             virtualDisplay = display
 
@@ -1422,7 +1428,9 @@ class CaptureService : Service() {
         }
 
         serviceScope.launch(captureDispatcher) {
-            cleanupCaptureResources(stopProjection = stopProjection)
+            cleanupCaptureResources(
+                stopProjection = stopProjection
+            )
             finalizeStopRequest(stopGeneration)
         }
     }
@@ -1543,7 +1551,9 @@ class CaptureService : Service() {
         }
     }
 
-    private fun cleanupCaptureResources(stopProjection: Boolean) {
+    private fun cleanupCaptureResources(
+        stopProjection: Boolean
+    ) {
         val server = rtspServer
         rtspServer = null
 
