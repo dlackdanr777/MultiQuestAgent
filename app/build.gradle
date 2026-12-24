@@ -21,8 +21,8 @@ android {
         targetSdk 34
 
         // 버전 정보
-        versionCode 49
-        versionName "0.1.48"
+        versionCode 51
+        versionName "0.1.50"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
