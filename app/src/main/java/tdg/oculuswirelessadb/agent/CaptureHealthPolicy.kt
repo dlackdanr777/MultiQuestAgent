@@ -10,6 +10,13 @@ internal data class CaptureHealthEvidence(
 )
 
 internal object CaptureHealthPolicy {
+    private const val BACKGROUND_ACTIVITY_START_BLOCKED =
+        "background_activity_start_blocked"
+
+    fun requiresUserAction(lastCaptureError: String): Boolean {
+        return lastCaptureError == BACKGROUND_ACTIVITY_START_BLOCKED
+    }
+
     fun isEncoderHealthy(
         evidence: CaptureHealthEvidence,
         maxFrameAgeMs: Long

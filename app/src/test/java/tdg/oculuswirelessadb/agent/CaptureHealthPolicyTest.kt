@@ -6,6 +6,20 @@ import org.junit.Test
 
 class CaptureHealthPolicyTest {
     @Test
+    fun `background activity policy block requires direct Agent UI action`() {
+        assertTrue(
+            CaptureHealthPolicy.requiresUserAction(
+                "background_activity_start_blocked"
+            )
+        )
+        assertFalse(
+            CaptureHealthPolicy.requiresUserAction(
+                "capture_first_frame_timeout"
+            )
+        )
+    }
+
+    @Test
     fun `zero clients do not make healthy encoder unhealthy`() {
         val healthy = CaptureHealthPolicy.isEncoderHealthy(
             evidence = evidence(

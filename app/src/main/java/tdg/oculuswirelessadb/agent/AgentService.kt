@@ -828,7 +828,13 @@ class AgentService : Service() {
             CaptureStateStore.STATE_STOPPED,
             CaptureStateStore.STATE_ERROR,
             CaptureStateStore.STATE_FROZEN,
-            "" -> !CaptureService.isCleanupInProgress
+            "" -> {
+                !CaptureService.isCleanupInProgress &&
+                    !CaptureHealthPolicy
+                        .requiresUserAction(
+                            snapshot.lastErrorMessage
+                        )
+            }
 
             else -> !CaptureService.isServiceAlive
         }
@@ -1467,7 +1473,8 @@ class AgentService : Service() {
     private fun failRecovery(
         session: RecoverySession,
         message: String,
-        detail: String
+        detail: String,
+        retryable: Boolean = true
     ) {
         if (
             !CaptureRecoveryManager.isCurrent(
@@ -1481,7 +1488,7 @@ class AgentService : Service() {
         AgentOperationStore.fail(
             session.operationId,
             message,
-            retryable = true
+            retryable = retryable
         )
         val failure = CaptureRecoveryManager.fail(
             session.operationId,
@@ -1602,7 +1609,8 @@ class AgentService : Service() {
                 failRecovery(
                     session = session,
                     message = message,
-                    detail = "activity_launch_verify"
+                    detail = "activity_launch_verify",
+                    retryable = false
                 )
                 updateNotification(
                     "권한 화면이 차단되었습니다. Agent를 한 번 열어 주십시오.",

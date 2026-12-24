@@ -182,6 +182,8 @@ object AgentCommandHandler {
     private val stopAllRequestLock =
         Any()
 
+    private val stopReceipts = StopRequestHistory()
+
     private var activeStopAllOperationId: String =
         ""
 
@@ -442,6 +444,8 @@ object AgentCommandHandler {
         val extrasJson =
             json.optJSONObject("extras")
                 ?.toString()
+        val contentRequestId =
+            requestIdFromPayload(extrasJson)
 
         if (packageName.isBlank()) {
             return error(
@@ -450,6 +454,8 @@ object AgentCommandHandler {
                 400
             )
         }
+
+        supersedePendingAppCommands(contentRequestId)
 
         /*
          * 빠른 전체 실행에서 첫 번째 후보가 설치되지 않은 경우
@@ -500,6 +506,7 @@ object AgentCommandHandler {
         ) {
             val duplicate =
                 lastLaunchOperationId.isNotBlank() &&
+                        AgentOperationStore.canMergeLaunch(lastLaunchOperationId) &&
                         lastLaunchPackageName.equals(
                             packageName,
                             ignoreCase = true
@@ -1340,6 +1347,17 @@ object AgentCommandHandler {
     ): AgentCommandResult {
         val json = parseBody(body) ?: return invalidJson()
 
+        // Legacy callers omit the field. Reject malformed IDs before reserving a STOP.
+        val requestId = if (json.has("stopRequestId")) {
+            val raw = json.opt("stopRequestId")
+            if (raw !is String || !StopRequestHistory.valid(raw)) {
+                return error("invalid_stop_request_id", "Invalid stopRequestId", 400)
+            }
+            raw
+        } else {
+            null
+        }
+
         Log.i(
             TAG,
             "handleStopAllStoryWing build=$HANDLER_BUILD_ID"
@@ -1409,6 +1427,20 @@ object AgentCommandHandler {
                 val now =
                     SystemClock.elapsedRealtime()
 
+                // A late copy must not raise the barrier or broadcast into a new lesson.
+                if (requestId != null) {
+                    val previous = stopReceipts.find(requestId, now)
+                    if (previous != null) {
+                        return accepted(
+                            operationId = previous,
+                            extra = JSONObject()
+                                .put("deduplicated", true)
+                                .put("immediateBroadcastCalls", 0)
+                                .put("completionMode", "PRIOR_STOP_RECEIPT")
+                        )
+                    }
+                }
+
                 val reusableOperationId =
                     activeStopAllOperationId
                         .takeIf { operationId ->
@@ -1418,7 +1450,7 @@ object AgentCommandHandler {
                                     AgentOperationStore.isPending(operationId)
                         }
 
-                if (!reusableOperationId.isNullOrBlank()) {
+                val result = if (!reusableOperationId.isNullOrBlank()) {
                     StopAllReservation(
                         operationId = reusableOperationId,
                         sequenceGeneration = 0L,
@@ -1450,6 +1482,10 @@ object AgentCommandHandler {
                         reused = false
                     )
                 }
+                if (requestId != null) {
+                    stopReceipts.remember(requestId, result.operationId, now)
+                }
+                result
             }
 
         if (reservation.reused) {
@@ -2562,8 +2598,10 @@ object AgentCommandHandler {
             )
         }
 
+        supersedePendingAppCommands(requestId)
+
         val operationId = AgentOperationStore.begin(
-            type = "appCommand",
+            type = AgentOperationStore.TYPE_APP_COMMAND,
             target = packageName,
             reason = command
         )
@@ -2858,6 +2896,54 @@ object AgentCommandHandler {
                     ?: break
                 appCommandRequests.remove(oldestKey)
             }
+        }
+    }
+
+    private fun supersedePendingAppCommands(requestId: String) {
+        if (requestId.isBlank()) return
+
+        val keepOperationId =
+            synchronized(appCommandRequestLock) {
+                appCommandRequests[requestId]
+                    ?.operationId
+                    .orEmpty()
+            }
+        val cancelled =
+            AgentOperationStore
+                .cancelPendingAppCommandsExcept(
+                    keepOperationId
+                )
+        if (cancelled.isEmpty()) return
+
+        synchronized(appCommandRequestLock) {
+            val cancelledIds = cancelled.toHashSet()
+            val iterator =
+                appCommandRequests.entries.iterator()
+            while (iterator.hasNext()) {
+                if (
+                    iterator
+                        .next()
+                        .value
+                        .operationId in
+                        cancelledIds
+                ) {
+                    iterator.remove()
+                }
+            }
+        }
+    }
+
+    private fun requestIdFromPayload(
+        payload: String?
+    ): String {
+        if (payload.isNullOrBlank()) return ""
+        return try {
+            JSONObject(payload)
+                .optString("requestId", "")
+                .trim()
+                .take(MAX_REQUEST_ID_LENGTH)
+        } catch (_: Exception) {
+            ""
         }
     }
 

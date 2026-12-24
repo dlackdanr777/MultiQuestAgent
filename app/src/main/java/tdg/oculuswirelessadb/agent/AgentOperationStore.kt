@@ -13,6 +13,7 @@ import java.util.UUID
 object AgentOperationStore {
 
     const val TYPE_LAUNCH = "launch"
+    const val TYPE_APP_COMMAND = "appCommand"
     const val TYPE_STOP = "stop"
     const val TYPE_STOP_ALL = "stopAllStoryWing"
     const val TYPE_CAPTURE_START = "captureStart"
@@ -157,6 +158,15 @@ object AgentOperationStore {
         operations[operationId]?.state
     }
 
+    // Only successful or still-live launches are eligible within the existing time window.
+    fun canMergeLaunch(operationId: String): Boolean = synchronized(lock) {
+        val op = operations[operationId] ?: return@synchronized false
+        op.type == TYPE_LAUNCH && when (op.state) {
+            STATE_ACCEPTED, STATE_DISPATCHED, STATE_STARTING, STATE_COMPLETED -> true
+            else -> false
+        }
+    }
+
     fun isPending(operationId: String): Boolean = synchronized(lock) {
         val state = operations[operationId]?.state ?: return@synchronized false
         !isTerminalState(state)
@@ -255,6 +265,29 @@ object AgentOperationStore {
                 operation.message = message
             }
         }
+    }
+
+    fun cancelPendingAppCommandsExcept(
+        keepOperationId: String,
+        message: String = "superseded_by_new_content"
+    ): List<String> = synchronized(lock) {
+        val now = System.currentTimeMillis()
+        val cancelled = mutableListOf<String>()
+        operations.values.forEach { operation ->
+            if (
+                operation.type == TYPE_APP_COMMAND &&
+                operation.id != keepOperationId &&
+                !isTerminalState(operation.state)
+            ) {
+                operation.state = STATE_CANCELLED
+                operation.updatedAtMs = now
+                operation.completedAtMs = now
+                operation.retryable = false
+                operation.message = message
+                cancelled.add(operation.id)
+            }
+        }
+        cancelled
     }
 
     fun cancelPendingLaunchForPackage(
