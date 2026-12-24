@@ -268,6 +268,8 @@ object QuestVrShellLauncher {
                         e
                     )
                 } finally {
+                    dispatchFence
+                        ?.finishSend()
                     completed.set(
                         true
                     )

@@ -1,6 +1,8 @@
 package tdg.oculuswirelessadb.agent
 
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -21,6 +23,54 @@ class FleetRetryTest {
         assertTrue(inFlight.beginSend())
         assertFalse(
             inFlight.cancelBeforeSend()
+        )
+    }
+
+    @Test
+    fun cancellationWaitsForCommittedLaunchSend() {
+        val version =
+            AtomicLong(3)
+        val fence =
+            LaunchDispatchFence(
+                version,
+                3
+            )
+        assertTrue(
+            fence.beginSend()
+        )
+        val started =
+            CountDownLatch(1)
+        val finished =
+            CountDownLatch(1)
+        val thread =
+            Thread {
+                started.countDown()
+                fence.cancelAndAwait()
+                finished.countDown()
+            }
+        thread.start()
+        assertTrue(
+            started.await(
+                1,
+                TimeUnit.SECONDS
+            )
+        )
+        assertFalse(
+            finished.await(
+                100,
+                TimeUnit.MILLISECONDS
+            )
+        )
+        fence.finishSend()
+        assertTrue(
+            finished.await(
+                1,
+                TimeUnit.SECONDS
+            )
+        )
+        thread.join(1_000)
+        assertFalse(
+            thread.isAlive
         )
     }
 

@@ -7,6 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class AppOperationRegressionTest {
     @Test
@@ -314,6 +315,9 @@ class AppOperationRegressionTest {
                 operationId
             )
         )
+        store.finishAppCommandDispatch(
+            operationId
+        )
     }
 
     @Test
@@ -344,23 +348,378 @@ class AppOperationRegressionTest {
     }
 
     @Test
+    fun launchAndAppCanArriveInEitherOrder() {
+        val store = AgentOperationStore
+        val launchFirstId =
+            "launch-first-${System.nanoTime()}"
+        val launch =
+            store.admitContentLaunch(
+                launchFirstId,
+                "lesson",
+                """{"lesson":1}""",
+                "HTTP_LAUNCH_FAST",
+                9_000L
+            )
+        assertEquals(
+            AgentOperationStore.ContentAdmissionState.NEW,
+            launch.state
+        )
+        val launchFirstApp =
+            store.admitAppCommand(
+                launchFirstId,
+                "lesson",
+                "select",
+                """{"lesson":1}""",
+                9_001L
+            )
+        assertEquals(
+            AgentOperationStore.ContentAdmissionState.NEW,
+            launchFirstApp.state
+        )
+
+        val appFirstId =
+            "app-first-${System.nanoTime()}"
+        val app =
+            store.admitAppCommand(
+                appFirstId,
+                "lesson",
+                "select",
+                """{"lesson":2}""",
+                9_002L
+            )
+        assertEquals(
+            AgentOperationStore.ContentAdmissionState.NEW,
+            app.state
+        )
+        val appFirstLaunch =
+            store.admitContentLaunch(
+                appFirstId,
+                "lesson",
+                """{"lesson":2}""",
+                "HTTP_LAUNCH_FAST",
+                9_003L
+            )
+        assertEquals(
+            AgentOperationStore.ContentAdmissionState.NEW,
+            appFirstLaunch.state
+        )
+        assertTrue(
+            store.isPending(
+                app.operationId
+            )
+        )
+        assertTrue(
+            store.isPending(
+                appFirstLaunch.operationId
+            )
+        )
+        store.cancelPendingAppCommands(
+            "stop"
+        )
+        store.cancelPendingLaunches(
+            "stop"
+        )
+    }
+
+    @Test
+    fun receiptExpiryKeepsSixtySecondLimit() {
+        val store = AgentOperationStore
+        val requestId =
+            "receipt-expiry-${System.nanoTime()}"
+        val initial =
+            store.admitAppCommand(
+                requestId,
+                "lesson",
+                "select",
+                """{"lesson":1}""",
+                20_000L
+            )
+        assertEquals(
+            AgentOperationStore.ContentAdmissionState.NEW,
+            initial.state
+        )
+        assertEquals(
+            AgentOperationStore.ContentAdmissionState.DUPLICATE,
+            store.admitAppCommand(
+                requestId,
+                "lesson",
+                "select",
+                """{"lesson":1}""",
+                79_999L
+            ).state
+        )
+        assertEquals(
+            AgentOperationStore.ContentAdmissionState.NEW,
+            store.admitAppCommand(
+                requestId,
+                "lesson",
+                "select",
+                """{"lesson":1}""",
+                80_000L
+            ).state
+        )
+    }
+
+    @Test
+    fun receiptCapacityEvictsOldestWithoutKeepingParallelStore() {
+        val store = AgentOperationStore
+        val prefix =
+            "receipt-capacity-${System.nanoTime()}-"
+        val first =
+            "$prefix-first"
+        assertEquals(
+            AgentOperationStore.ContentAdmissionState.NEW,
+            store.admitAppCommand(
+                first,
+                "lesson",
+                "select",
+                """{"lesson":0}""",
+                30_000L
+            ).state
+        )
+        for (index in 1..100) {
+            store.admitAppCommand(
+                "$prefix$index",
+                "lesson",
+                "select",
+                """{"lesson":$index}""",
+                30_000L + index
+            )
+        }
+        assertEquals(
+            AgentOperationStore.ContentAdmissionState.NEW,
+            store.admitAppCommand(
+                first,
+                "lesson",
+                "select",
+                """{"lesson":0}""",
+                30_200L
+            ).state
+        )
+    }
+
+    @Test
+    fun receivedLessonAckCanOnlyAdvanceToApplied() {
+        val store = AgentOperationStore
+        val requestId =
+            "lesson-ack-${System.nanoTime()}"
+        val admission =
+            store.admitAppCommand(
+                requestId,
+                "lesson",
+                "select",
+                """{"lesson":3}""",
+                10_000L
+            )
+        store.markDispatched(
+            admission.operationId
+        )
+
+        assertTrue(
+            store.recordLessonAck(
+                admission.operationId,
+                "lesson",
+                "select",
+                requestId,
+                "received",
+                "",
+                10_001L
+            )
+        )
+        assertEquals(
+            AgentOperationStore.STATE_COMPLETED,
+            store.stateOf(
+                admission.operationId
+            )
+        )
+        assertTrue(
+            store.recordLessonAck(
+                admission.operationId,
+                "lesson",
+                "select",
+                requestId,
+                "applied",
+                "",
+                10_002L
+            )
+        )
+        assertEquals(
+            "COMMAND_ACK_applied",
+            store.messageOf(
+                admission.operationId
+            )
+        )
+
+        assertFalse(
+            store.recordLessonAck(
+                admission.operationId,
+                "lesson",
+                "select",
+                requestId,
+                "rejected",
+                "",
+                10_003L
+            )
+        )
+        assertFalse(
+            store.recordLessonAck(
+                admission.operationId,
+                "other",
+                "select",
+                requestId,
+                "applied",
+                "",
+                10_004L
+            )
+        )
+    }
+
+    @Test
+    fun rejectedLessonCanBeRetriedOnceOnly() {
+        val store = AgentOperationStore
+        val requestId =
+            "lesson-reject-${System.nanoTime()}"
+        val admission =
+            store.admitAppCommand(
+                requestId,
+                "lesson",
+                "select",
+                """{"lesson":4}""",
+                11_000L
+            )
+        store.markDispatched(
+            admission.operationId
+        )
+
+        assertTrue(
+            store.recordLessonAck(
+                admission.operationId,
+                "lesson",
+                "select",
+                requestId,
+                "rejected",
+                "lesson app rejected",
+                11_001L
+            )
+        )
+        val replay =
+            store.claimRejectedLesson(
+                admission.operationId,
+                "lesson",
+                "select",
+                requestId,
+                11_002L
+            )
+        requireNotNull(replay)
+        assertEquals(
+            """{"lesson":4}""",
+            replay.payload
+        )
+        assertNull(
+            store.claimRejectedLesson(
+                admission.operationId,
+                "lesson",
+                "select",
+                requestId,
+                11_003L
+            )
+        )
+        assertTrue(
+            store.isPending(
+                replay.operationId
+            )
+        )
+
+        store.cancel(
+            replay.operationId,
+            "stop"
+        )
+        assertFalse(
+            store.recordLessonAck(
+                replay.operationId,
+                "lesson",
+                "select",
+                requestId,
+                "applied",
+                "",
+                11_004L
+            )
+        )
+    }
+
+    @Test
+    fun unknownAndErrorLessonAckAreUnretryable() {
+        val store = AgentOperationStore
+        listOf(
+            "unknown",
+            "error"
+        ).forEachIndexed {
+                index,
+                status ->
+            val requestId =
+                "lesson-$status-${System.nanoTime()}"
+            val admission =
+                store.admitAppCommand(
+                    requestId,
+                    "lesson",
+                    "select",
+                    """{"lesson":$index}""",
+                    12_000L +
+                        index
+                )
+            assertTrue(
+                store.recordLessonAck(
+                    admission.operationId,
+                    "lesson",
+                    "select",
+                    requestId,
+                    status,
+                    "",
+                    12_100L +
+                        index
+                )
+            )
+            val operationState =
+                store.stateOf(
+                    admission.operationId
+                )
+            assertEquals(
+                AgentOperationStore.STATE_FAILED,
+                operationState
+            )
+            assertNull(
+                store.claimRejectedLesson(
+                    admission.operationId,
+                    "lesson",
+                    "select",
+                    requestId,
+                    12_101L +
+                        index
+                )
+            )
+        }
+    }
+
+    @Test
     fun stopCancelsOnlyTargetedPendingContent() {
         val store = AgentOperationStore
+        val target =
+            "stop-target-${System.nanoTime()}"
         val lesson =
             store.begin(
                 AgentOperationStore.TYPE_APP_COMMAND,
-                "lesson"
+                target
             )
         val other =
             store.begin(
                 AgentOperationStore.TYPE_APP_COMMAND,
-                "other"
+                "other-$target"
             )
 
         assertEquals(
             listOf(lesson),
             store.cancelPendingAppCommandsForTarget(
-                "LESSON",
+                target.uppercase(),
                 "stop_target"
             )
         )
@@ -370,11 +729,10 @@ class AppOperationRegressionTest {
         )
         assertTrue(store.isPending(other))
 
-        assertEquals(
-            listOf(other),
+        assertTrue(
             store.cancelPendingAppCommands(
                 "stop_all"
-            )
+            ).contains(other)
         )
         assertEquals(
             AgentOperationStore.STATE_CANCELLED,
@@ -442,5 +800,343 @@ class AppOperationRegressionTest {
                 .size
         )
         store.cancel(outcomes.first().operationId)
+    }
+
+    @Test
+    fun cancellationWaitsForTerminalInFlightBroadcast() {
+        val store = AgentOperationStore
+        val requestId =
+            "dispatch-wait-${System.nanoTime()}"
+        val admission =
+            store.admitAppCommand(
+                requestId,
+                "dispatch-wait",
+                "select",
+                """{"lesson":9}""",
+                5_000L
+            )
+        assertTrue(
+            store.tryBeginAppCommandDispatch(
+                admission.operationId
+            )
+        )
+        assertTrue(
+            store.confirmAppCommandDispatch(
+                admission.operationId
+            )
+        )
+        store.complete(
+            admission.operationId,
+            "COMMAND_ACK_received"
+        )
+
+        val cancellationStarted =
+            CountDownLatch(1)
+        val cancellationFinished =
+            CountDownLatch(1)
+        val canceller =
+            Thread {
+                cancellationStarted.countDown()
+                store.cancelPendingAppCommandsForTarget(
+                    "DISPATCH-WAIT",
+                    "stop_test"
+                )
+                cancellationFinished.countDown()
+            }
+        canceller.start()
+        assertTrue(
+            cancellationStarted.await(
+                1,
+                java.util.concurrent.TimeUnit.SECONDS
+            )
+        )
+        assertFalse(
+            cancellationFinished.await(
+                100,
+                java.util.concurrent.TimeUnit.MILLISECONDS
+            )
+        )
+
+        store.finishAppCommandDispatch(
+            admission.operationId
+        )
+        assertTrue(
+            cancellationFinished.await(
+                1,
+                java.util.concurrent.TimeUnit.SECONDS
+            )
+        )
+        canceller.join(1_000)
+        assertFalse(canceller.isAlive)
+        assertEquals(
+            AgentOperationStore.STATE_COMPLETED,
+            store.stateOf(
+                admission.operationId
+            )
+        )
+    }
+
+    @Test
+    fun launchCancellationWaitsForPairedAppBroadcast() {
+        val store = AgentOperationStore
+        val requestId =
+            "launch-wait-${System.nanoTime()}"
+        val app =
+            store.admitAppCommand(
+                requestId,
+                "launch-wait",
+                "select",
+                """{"lesson":9}""",
+                5_000L
+            )
+        val launch =
+            store.admitContentLaunch(
+                requestId,
+                "launch-wait",
+                """{"lesson":9}""",
+                "HTTP_LAUNCH_FAST",
+                5_001L
+            )
+        assertTrue(
+            store.tryBeginAppCommandDispatch(
+                app.operationId
+            )
+        )
+        assertTrue(
+            store.confirmAppCommandDispatch(
+                app.operationId
+            )
+        )
+
+        val finished =
+            CountDownLatch(1)
+        val canceller =
+            Thread {
+                store.cancelPendingLaunches(
+                    "new_launch"
+                )
+                finished.countDown()
+            }
+        canceller.start()
+        assertFalse(
+            finished.await(
+                100,
+                TimeUnit.MILLISECONDS
+            )
+        )
+        store.finishAppCommandDispatch(
+            app.operationId
+        )
+        assertTrue(
+            finished.await(
+                1,
+                TimeUnit.SECONDS
+            )
+        )
+        canceller.join(1_000)
+        assertFalse(canceller.isAlive)
+        assertEquals(
+            AgentOperationStore.STATE_CANCELLED,
+            store.stateOf(
+                launch.operationId
+            )
+        )
+        assertEquals(
+            AgentOperationStore.STATE_CANCELLED,
+            store.stateOf(
+                app.operationId
+            )
+        )
+    }
+
+    @Test
+    fun pruningDoesNotReleaseInFlightDispatchLatch() {
+        val store = AgentOperationStore
+        val operationId =
+            store.begin(
+                AgentOperationStore.TYPE_APP_COMMAND,
+                "prune-dispatch"
+            )
+        assertTrue(
+            store.tryBeginAppCommandDispatch(
+                operationId
+            )
+        )
+        assertTrue(
+            store.confirmAppCommandDispatch(
+                operationId
+            )
+        )
+        store.cancel(
+            operationId,
+            "stop_before_send"
+        )
+        repeat(110) {
+            store.complete(
+                store.begin(
+                    AgentOperationStore.TYPE_WAKE
+                )
+            )
+        }
+        assertEquals(
+            AgentOperationStore.STATE_CANCELLED,
+            store.stateOf(
+                operationId
+            )
+        )
+
+        val finished =
+            CountDownLatch(1)
+        val canceller =
+            Thread {
+                store.cancelPendingAppCommands(
+                    "stop_wait"
+                )
+                finished.countDown()
+            }
+        canceller.start()
+        assertFalse(
+            finished.await(
+                100,
+                TimeUnit.MILLISECONDS
+            )
+        )
+        store.finishAppCommandDispatch(
+            operationId
+        )
+        assertTrue(
+            finished.await(
+                1,
+                TimeUnit.SECONDS
+            )
+        )
+        canceller.join(1_000)
+        assertFalse(canceller.isAlive)
+    }
+
+    @Test
+    fun correlatedAckCanResolveProvisionalTimeout() {
+        val store = AgentOperationStore
+        val requestId =
+            "timeout-ack-${System.nanoTime()}"
+        val admission =
+            store.admitAppCommand(
+                requestId,
+                "timeout-ack",
+                "select",
+                """{"lesson":10}""",
+                10_000L
+            )
+        store.fail(
+            admission.operationId,
+            "app_command_ack_timeout",
+            true
+        )
+
+        assertTrue(
+            store.recordLessonAck(
+                admission.operationId,
+                "timeout-ack",
+                "select",
+                requestId,
+                "received",
+                "late receipt",
+                10_001L
+            )
+        )
+        assertTrue(
+            store.recordLessonAck(
+                admission.operationId,
+                "timeout-ack",
+                "select",
+                requestId,
+                "applied",
+                "late apply",
+                10_002L
+            )
+        )
+        assertEquals(
+            AgentOperationStore.STATE_COMPLETED,
+            store.stateOf(
+                admission.operationId
+            )
+        )
+    }
+
+    @Test
+    fun correlatedErrorCanResolveProvisionalTimeout() {
+        val store = AgentOperationStore
+        val requestId =
+            "timeout-error-${System.nanoTime()}"
+        val admission =
+            store.admitAppCommand(
+                requestId,
+                "timeout-error",
+                "select",
+                """{"lesson":11}""",
+                10_000L
+            )
+        store.fail(
+            admission.operationId,
+            "app_command_ack_timeout",
+            true
+        )
+
+        assertTrue(
+            store.recordLessonAck(
+                admission.operationId,
+                "timeout-error",
+                "select",
+                requestId,
+                "error",
+                "late app error",
+                10_001L
+            )
+        )
+        assertEquals(
+            AgentOperationStore.STATE_FAILED,
+            store.stateOf(
+                admission.operationId
+            )
+        )
+        assertEquals(
+            "COMMAND_ACK_error",
+            store.messageOf(
+                admission.operationId
+            )
+        )
+
+        val unknownRequestId =
+            "timeout-unknown-${System.nanoTime()}"
+        val unknownAdmission =
+            store.admitAppCommand(
+                unknownRequestId,
+                "timeout-unknown",
+                "select",
+                """{"lesson":12}""",
+                10_002L
+            )
+        store.fail(
+            unknownAdmission.operationId,
+            "app_command_ack_timeout",
+            true
+        )
+        assertTrue(
+            store.recordLessonAck(
+                unknownAdmission.operationId,
+                "timeout-unknown",
+                "select",
+                unknownRequestId,
+                "mystery",
+                "late unknown",
+                10_003L
+            )
+        )
+        assertEquals(
+            "unknown_command_ack",
+            store.messageOf(
+                unknownAdmission.operationId
+            )
+        )
     }
 }

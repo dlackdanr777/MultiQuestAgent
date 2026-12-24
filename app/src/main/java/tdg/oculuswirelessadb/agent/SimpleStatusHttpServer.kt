@@ -276,7 +276,11 @@ class SimpleStatusHttpServer(
                         targetRejected ||
                         boundRouteRejected ||
                         path ==
-                            "/command/retryFailedLaunch"
+                            "/command/retryFailedLaunch" ||
+                        path ==
+                            "/command/retryRejectedLesson" ||
+                        path ==
+                            "/command/testFailNextLaunchBeforeDispatch"
                     ) {
                         writeJsonResponse(
                             socket = socket,

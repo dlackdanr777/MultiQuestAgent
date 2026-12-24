@@ -1,11 +1,16 @@
 package tdg.oculuswirelessadb.agent;
 
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.CountDownLatch;
 
 /** One winner between Main Looper delivery and cancellation before delivery. */
 public final class LaunchDispatchFence {
-    private final AtomicBoolean open = new AtomicBoolean(true);
+    private static final int OPEN = 0;
+    private static final int SENDING = 1;
+    private static final int CLOSED = 2;
+    private final AtomicInteger state = new AtomicInteger(OPEN);
+    private final CountDownLatch completion = new CountDownLatch(1);
     private final AtomicLong generation;
     private final long expected;
 
@@ -15,13 +20,49 @@ public final class LaunchDispatchFence {
     }
 
     public boolean beginSend() {
-        return generation.get() == expected &&
-                open.compareAndSet(true, false);
+        if (generation.get() != expected) {
+            return false;
+        }
+        if (!state.compareAndSet(OPEN, SENDING)) {
+            return false;
+        }
+        if (generation.get() != expected) {
+            finishSend();
+            return false;
+        }
+        return true;
+    }
+
+    public void finishSend() {
+        if (state.compareAndSet(SENDING, CLOSED)) {
+            completion.countDown();
+        }
     }
 
     public boolean cancelBeforeSend() {
-        return open.compareAndSet(true, false) &&
-                generation.get() == expected;
+        if (!state.compareAndSet(OPEN, CLOSED)) {
+            return false;
+        }
+        completion.countDown();
+        return generation.get() == expected;
+    }
+
+    public void cancelAndAwait() {
+        if (state.compareAndSet(OPEN, CLOSED)) {
+            completion.countDown();
+            return;
+        }
+        if (state.get() != SENDING) {
+            return;
+        }
+        try {
+            completion.await();
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(
+                    "Interrupted waiting for launch dispatch",
+                    ex);
+        }
     }
 
     static final class Receipt {

@@ -4,7 +4,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
-import org.json.JSONObject
 
 class StoryWingAppStateReceiver : BroadcastReceiver() {
 
@@ -197,16 +196,6 @@ class StoryWingAppStateReceiver : BroadcastReceiver() {
             return
         }
 
-        if (!AgentOperationStore.isPending(operationId)) {
-            Log.w(
-                TAG,
-                "COMMAND_ACK ignored: operation not pending. " +
-                        "operationId=$operationId " +
-                        "sourcePackage=${intent.getStringExtra(EXTRA_PACKAGE_NAME)}"
-            )
-            return
-        }
-
         val packageName = intent
             .getStringExtra(EXTRA_PACKAGE_NAME)
             ?.trim()
@@ -233,50 +222,31 @@ class StoryWingAppStateReceiver : BroadcastReceiver() {
             ?.trim()
             .orEmpty()
 
-        val details = JSONObject()
-            .put("packageName", packageName)
-            .put("command", command)
-            .put("requestId", requestId)
-            .put("ackStatus", status)
-            .put("ackMessage", message)
-
-        when (status) {
-            "received",
-            "stored",
-            "applied",
-            "completed",
-            "ok" -> {
-                AgentOperationStore.complete(
-                    operationId = operationId,
-                    message = "COMMAND_ACK_${status.ifBlank { "received" }}",
-                    details = details
-                )
-            }
-
-            "failed",
-            "error",
-            "rejected" -> {
-                AgentOperationStore.fail(
-                    operationId = operationId,
-                    message = message.ifBlank { "app_command_rejected" },
-                    retryable = true,
-                    details = details
-                )
-            }
-
-            else -> {
-                AgentOperationStore.complete(
-                    operationId = operationId,
-                    message = "COMMAND_ACK_RECEIVED",
-                    details = details
-                )
-            }
-        }
-
+        val recorded =
+            AgentOperationStore.recordLessonAck(
+                operationId =
+                    operationId,
+                target =
+                    packageName,
+                command =
+                    command,
+                requestId =
+                    requestId,
+                status =
+                    status,
+                message =
+                    message,
+                nowElapsedMs =
+                    android.os.SystemClock
+                        .elapsedRealtime()
+            )
         Log.i(
             TAG,
-            "COMMAND_ACK. operationId=$operationId " +
-                    "package=$packageName command=$command status=$status"
+            "COMMAND_ACK recorded=$recorded " +
+                "operationId=$operationId " +
+                "package=$packageName " +
+                "command=$command " +
+                "status=$status"
         )
     }
 }

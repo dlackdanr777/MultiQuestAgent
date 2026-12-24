@@ -3,6 +3,7 @@ package tdg.oculuswirelessadb.agent
 import org.json.JSONObject
 import java.util.LinkedHashMap
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -36,6 +37,22 @@ object AgentOperationStore {
     private const val DISPATCH_RESERVED = 1
     private const val DISPATCH_CONFIRMED = 2
     private const val DISPATCH_CANCELLED = 3
+    private val RECEIPT_ACK_STATUSES =
+        setOf(
+            "received",
+            "stored",
+            "ok"
+        )
+    private val APPLIED_ACK_STATUSES =
+        setOf(
+            "applied",
+            "completed"
+        )
+    private val FAILED_ACK_STATUSES =
+        setOf(
+            "failed",
+            "error"
+        )
 
     enum class ContentAdmissionState {
         NEW,
@@ -71,17 +88,28 @@ object AgentOperationStore {
         LinkedHashMap<String, ContentRequestReceipt>()
     private val appCommandDispatchGates =
         LinkedHashMap<String, AtomicInteger>()
+    private val appCommandDispatchCompletions =
+        LinkedHashMap<String, CountDownLatch>()
     private var latestOperationId: String = ""
     private var activeObservedFor: String = ""
     private var latestAppCommandRequestId: String = ""
 
     private data class ContentRequestReceipt(
-        val operationId: String,
+        var operationId: String,
         val target: String,
         val command: String,
         val payloadFingerprint: String,
         val expiresAtElapsedMs: Long,
+        val payload: String,
+        var ackStatus: String = "",
+        var rejectedAtElapsedMs: Long? = null,
+        var manualRetryUsed: Boolean = false,
         var revoked: Boolean = false
+    )
+
+    data class LessonReplay(
+        val operationId: String,
+        val payload: String
     )
 
     fun begin(
@@ -131,74 +159,90 @@ object AgentOperationStore {
         command: String,
         payloadFingerprint: String,
         nowElapsedMs: Long
-    ): ContentAdmission = synchronized(lock) {
-        pruneContentRequestsLocked(nowElapsedMs)
+    ): ContentAdmission {
+        var completions =
+            emptyList<CountDownLatch>()
+        val admission =
+            synchronized(lock) {
+                pruneContentRequestsLocked(nowElapsedMs)
 
-        appCommandReceipts[requestId]?.let { receipt ->
-            if (receipt.revoked) {
-                return@synchronized ContentAdmission(
-                    ContentAdmissionState.STALE,
-                    receipt.operationId
+                appCommandReceipts[requestId]?.let { receipt ->
+                    if (receipt.revoked) {
+                        return@synchronized ContentAdmission(
+                            ContentAdmissionState.STALE,
+                            receipt.operationId
+                        )
+                    }
+                    return@synchronized if (
+                        receipt.target == target &&
+                        receipt.command == command &&
+                        receipt.payloadFingerprint ==
+                            payloadFingerprint
+                    ) {
+                        ContentAdmission(
+                            ContentAdmissionState.DUPLICATE,
+                            receipt.operationId
+                        )
+                    } else {
+                        ContentAdmission(
+                            ContentAdmissionState.CONFLICT,
+                            receipt.operationId
+                        )
+                    }
+                }
+
+                launchReceipts[requestId]?.let { receipt ->
+                    if (receipt.revoked) {
+                        return@synchronized ContentAdmission(
+                            ContentAdmissionState.STALE,
+                            receipt.operationId
+                        )
+                    }
+                    if (receipt.target != target) {
+                        return@synchronized ContentAdmission(
+                            ContentAdmissionState.CONFLICT,
+                            receipt.operationId
+                        )
+                    }
+                }
+
+                cancelPendingAppCommandsExceptLocked(
+                    "",
+                    keepRequestId = requestId
                 )
-            }
-            return@synchronized if (
-                receipt.target == target &&
-                receipt.command == command &&
-                receipt.payloadFingerprint == payloadFingerprint
-            ) {
+                completions =
+                    allDispatchCompletionsLocked()
+                val operationId =
+                    beginLocked(
+                        TYPE_APP_COMMAND,
+                        target,
+                        command
+                    )
+                appCommandReceipts[requestId] =
+                    ContentRequestReceipt(
+                        operationId = operationId,
+                        target = target,
+                        command = command,
+                        payloadFingerprint =
+                            payloadFingerprint,
+                        expiresAtElapsedMs =
+                            nowElapsedMs +
+                                CONTENT_REQUEST_TTL_MS,
+                        payload = payloadFingerprint
+                    )
+                trimContentReceiptsLocked()
+                latestAppCommandRequestId =
+                    requestId
+
                 ContentAdmission(
-                    ContentAdmissionState.DUPLICATE,
-                    receipt.operationId
-                )
-            } else {
-                ContentAdmission(
-                    ContentAdmissionState.CONFLICT,
-                    receipt.operationId
+                    ContentAdmissionState.NEW,
+                    operationId
                 )
             }
-        }
-
-        launchReceipts[requestId]?.let { receipt ->
-            if (receipt.revoked) {
-                return@synchronized ContentAdmission(
-                    ContentAdmissionState.STALE,
-                    receipt.operationId
-                )
-            }
-            if (receipt.target != target) {
-                return@synchronized ContentAdmission(
-                    ContentAdmissionState.CONFLICT,
-                    receipt.operationId
-                )
-            }
-        }
-
-        cancelPendingAppCommandsExceptLocked(
-            "",
-            keepRequestId = requestId
+        awaitDispatchCompletions(
+            completions
         )
-        val operationId =
-            beginLocked(
-                TYPE_APP_COMMAND,
-                target,
-                command
-            )
-        appCommandReceipts[requestId] =
-            ContentRequestReceipt(
-                operationId = operationId,
-                target = target,
-                command = command,
-                payloadFingerprint = payloadFingerprint,
-                expiresAtElapsedMs =
-                    nowElapsedMs + CONTENT_REQUEST_TTL_MS
-            )
-        trimContentReceiptsLocked()
-        latestAppCommandRequestId = requestId
-
-        ContentAdmission(
-            ContentAdmissionState.NEW,
-            operationId
-        )
+        return admission
     }
 
     fun admitContentLaunch(
@@ -207,91 +251,94 @@ object AgentOperationStore {
         payloadFingerprint: String,
         reason: String,
         nowElapsedMs: Long
-    ): ContentAdmission = synchronized(lock) {
-        pruneContentRequestsLocked(nowElapsedMs)
+    ): ContentAdmission {
+        val admission =
+            synchronized(lock) {
+                pruneContentRequestsLocked(
+                    nowElapsedMs
+                )
 
-        launchReceipts[requestId]?.let { receipt ->
-            if (receipt.revoked) {
-                return@synchronized ContentAdmission(
-                    ContentAdmissionState.STALE,
-                    receipt.operationId
+                launchReceipts[requestId]
+                    ?.let { receipt ->
+                    if (receipt.revoked) {
+                        return@synchronized ContentAdmission(
+                            ContentAdmissionState.STALE,
+                            receipt.operationId
+                        )
+                    }
+                    return@synchronized ContentAdmission(
+                        if (
+                            receipt.target == target &&
+                            receipt.payloadFingerprint ==
+                                payloadFingerprint
+                        ) {
+                            ContentAdmissionState.DUPLICATE
+                        } else {
+                            ContentAdmissionState.CONFLICT
+                        },
+                        receipt.operationId
+                    )
+                }
+
+                val appReceipt =
+                    appCommandReceipts[requestId]
+                if (appReceipt != null) {
+                    if (appReceipt.revoked) {
+                        return@synchronized ContentAdmission(
+                            ContentAdmissionState.STALE,
+                            appReceipt.operationId
+                        )
+                    }
+                    if (appReceipt.target != target) {
+                        return@synchronized ContentAdmission(
+                            ContentAdmissionState.CONFLICT,
+                            appReceipt.operationId
+                        )
+                    }
+
+                    val appState =
+                        operations[
+                            appReceipt.operationId
+                        ]?.state.orEmpty()
+                    if (
+                        appState.isBlank() ||
+                        appState == STATE_CANCELLED ||
+                        latestAppCommandRequestId !=
+                            requestId
+                    ) {
+                        return@synchronized ContentAdmission(
+                            ContentAdmissionState.STALE,
+                            appReceipt.operationId
+                        )
+                    }
+                }
+
+                val operationId =
+                    beginLocked(
+                        TYPE_LAUNCH,
+                        target,
+                        reason
+                    )
+                launchReceipts[requestId] =
+                    ContentRequestReceipt(
+                        operationId = operationId,
+                        target = target,
+                        command = "",
+                        payloadFingerprint =
+                            payloadFingerprint,
+                        expiresAtElapsedMs =
+                            nowElapsedMs +
+                                CONTENT_REQUEST_TTL_MS,
+                        payload = ""
+                    )
+                trimContentReceiptsLocked()
+
+                ContentAdmission(
+                    ContentAdmissionState.NEW,
+                    operationId
                 )
             }
-            return@synchronized ContentAdmission(
-                if (
-                    receipt.target == target &&
-                    receipt.payloadFingerprint ==
-                        payloadFingerprint
-                ) {
-                    ContentAdmissionState.DUPLICATE
-                } else {
-                    ContentAdmissionState.CONFLICT
-                },
-                receipt.operationId
-            )
-        }
-
-        val appReceipt =
-            appCommandReceipts[requestId]
-        if (appReceipt != null) {
-            if (appReceipt.revoked) {
-                return@synchronized ContentAdmission(
-                    ContentAdmissionState.STALE,
-                    appReceipt.operationId
-                )
-            }
-            if (appReceipt.target != target) {
-                return@synchronized ContentAdmission(
-                    ContentAdmissionState.CONFLICT,
-                    appReceipt.operationId
-                )
-            }
-
-            val appState =
-                operations[appReceipt.operationId]
-                    ?.state
-                    .orEmpty()
-            if (
-                appState.isBlank() ||
-                appState == STATE_CANCELLED ||
-                latestAppCommandRequestId != requestId
-            ) {
-                return@synchronized ContentAdmission(
-                    ContentAdmissionState.STALE,
-                    appReceipt.operationId
-                )
-            }
-        }
-
-        cancelPendingLaunchesLocked(
-            "superseded_by_new_launch"
-        )
-        cancelPendingAppCommandsExceptLocked(
-            appReceipt?.operationId.orEmpty()
-        )
-
-        val operationId =
-            beginLocked(
-                TYPE_LAUNCH,
-                target,
-                reason
-            )
-        launchReceipts[requestId] =
-            ContentRequestReceipt(
-                operationId = operationId,
-                target = target,
-                command = "",
-                payloadFingerprint =
-                    payloadFingerprint,
-                expiresAtElapsedMs =
-                    nowElapsedMs + CONTENT_REQUEST_TTL_MS
-            )
-        trimContentReceiptsLocked()
-
-        ContentAdmission(
-            ContentAdmissionState.NEW,
-            operationId
-        )
+        return admission
     }
 
     fun markDispatched(
@@ -361,28 +408,413 @@ object AgentOperationStore {
         )
     }
 
+    fun recordLessonAck(
+        operationId: String,
+        target: String,
+        command: String,
+        requestId: String,
+        status: String,
+        message: String,
+        nowElapsedMs: Long
+    ): Boolean = synchronized(lock) {
+        pruneContentRequestsLocked(
+            nowElapsedMs
+        )
+        val receipt =
+            appCommandReceipts[requestId]
+                ?: return@synchronized false
+        val operation =
+            operations[operationId]
+                ?: return@synchronized false
+        if (
+            receipt.revoked ||
+            receipt.operationId != operationId ||
+            receipt.target != target ||
+            receipt.command != command ||
+            operation.type != TYPE_APP_COMMAND ||
+            operation.target != target ||
+            operation.reason != command ||
+            operation.state == STATE_CANCELLED
+        ) {
+            return@synchronized false
+        }
+
+        val normalized =
+            status.trim().lowercase()
+        val received =
+            normalized in RECEIPT_ACK_STATUSES
+        val applied =
+            normalized in APPLIED_ACK_STATUSES
+        val rejected =
+            normalized == "rejected"
+        val failed =
+            normalized in FAILED_ACK_STATUSES
+        val timedOut =
+            operation.state == STATE_FAILED &&
+                operation.message ==
+                    "app_command_ack_timeout"
+
+        when {
+            applied -> {
+                if (
+                    operation.state ==
+                        STATE_CANCELLED ||
+                    (
+                        operation.state ==
+                            STATE_FAILED &&
+                        !timedOut
+                    ) ||
+                    (
+                        operation.state ==
+                            STATE_COMPLETED &&
+                        receipt.ackStatus !in
+                            RECEIPT_ACK_STATUSES
+                        )
+                ) {
+                    return@synchronized false
+                }
+                setOperationStateLocked(
+                    operation,
+                    STATE_COMPLETED,
+                    "COMMAND_ACK_$normalized",
+                    false,
+                    lessonAckDetailsJson(
+                        target,
+                        command,
+                        requestId,
+                        normalized,
+                        message,
+                        receipt.manualRetryUsed
+                    )
+                )
+                receipt.ackStatus =
+                    normalized
+            }
+            received -> {
+                if (
+                    operation.state ==
+                        STATE_COMPLETED &&
+                    receipt.ackStatus in
+                        APPLIED_ACK_STATUSES
+                ) {
+                    return@synchronized true
+                }
+                if (
+                    isTerminalState(
+                        operation.state
+                    ) &&
+                    !timedOut
+                ) {
+                    return@synchronized false
+                }
+                if (
+                    operation.state ==
+                        STATE_FAILED &&
+                    operation.message !=
+                        "app_command_ack_timeout"
+                ) {
+                    return@synchronized false
+                }
+                setOperationStateLocked(
+                    operation,
+                    STATE_COMPLETED,
+                    "COMMAND_ACK_$normalized",
+                    false,
+                    lessonAckDetailsJson(
+                        target,
+                        command,
+                        requestId,
+                        normalized,
+                        message,
+                        receipt.manualRetryUsed
+                    )
+                )
+                receipt.ackStatus =
+                    normalized
+            }
+            rejected -> {
+                if (
+                    isTerminalState(
+                        operation.state
+                    ) &&
+                    !timedOut
+                ) {
+                    if (
+                        operation.state ==
+                            STATE_COMPLETED &&
+                        receipt.ackStatus in
+                            RECEIPT_ACK_STATUSES
+                    ) {
+                        setOperationStateLocked(
+                            operation,
+                            STATE_FAILED,
+                            "COMMAND_ACK_rejected",
+                            false,
+                            lessonAckDetailsJson(
+                                target,
+                                command,
+                                requestId,
+                                normalized,
+                                message,
+                                false
+                            )
+                        )
+                        receipt.ackStatus =
+                            normalized
+                        return@synchronized true
+                    }
+                    return@synchronized false
+                }
+                receipt.ackStatus =
+                    normalized
+                receipt.rejectedAtElapsedMs =
+                    nowElapsedMs
+                setOperationStateLocked(
+                    operation,
+                    STATE_FAILED,
+                    "COMMAND_ACK_rejected",
+                    !receipt.manualRetryUsed,
+                    lessonAckDetailsJson(
+                        target,
+                        command,
+                        requestId,
+                        normalized,
+                        message,
+                        !receipt.manualRetryUsed
+                    )
+                )
+            }
+            failed -> {
+                if (
+                    isTerminalState(
+                        operation.state
+                    ) &&
+                    !timedOut
+                ) {
+                    return@synchronized false
+                }
+                receipt.ackStatus =
+                    normalized
+                setOperationStateLocked(
+                    operation,
+                    STATE_FAILED,
+                    "COMMAND_ACK_$normalized",
+                    false,
+                    lessonAckDetailsJson(
+                        target,
+                        command,
+                        requestId,
+                        normalized,
+                        message,
+                        false
+                    )
+                )
+            }
+            else -> {
+                if (
+                    isTerminalState(
+                        operation.state
+                    ) &&
+                    !timedOut
+                ) {
+                    return@synchronized false
+                }
+                receipt.ackStatus =
+                    normalized
+                setOperationStateLocked(
+                    operation,
+                    STATE_FAILED,
+                    "unknown_command_ack",
+                    false,
+                    lessonAckDetailsJson(
+                        target,
+                        command,
+                        requestId,
+                        normalized,
+                        message,
+                        false
+                    )
+                )
+            }
+        }
+        true
+    }
+
+    fun claimRejectedLesson(
+        operationId: String,
+        target: String,
+        command: String,
+        requestId: String,
+        nowElapsedMs: Long
+    ): LessonReplay? =
+        synchronized(lock) {
+            pruneContentRequestsLocked(
+                nowElapsedMs
+            )
+            val receipt =
+                appCommandReceipts[requestId]
+                    ?: return@synchronized null
+            val operation =
+                operations[operationId]
+                    ?: return@synchronized null
+            val rejectedAt =
+                receipt.rejectedAtElapsedMs
+                    ?: return@synchronized null
+            if (
+                receipt.revoked ||
+                receipt.manualRetryUsed ||
+                receipt.operationId !=
+                    operationId ||
+                receipt.target != target ||
+                receipt.command != command ||
+                receipt.ackStatus !=
+                    "rejected" ||
+                operation.type !=
+                    TYPE_APP_COMMAND ||
+                operation.target != target ||
+                operation.reason != command ||
+                operation.state !=
+                    STATE_FAILED ||
+                !operation.retryable ||
+                operation.message !=
+                    "COMMAND_ACK_rejected" ||
+                nowElapsedMs < rejectedAt ||
+                nowElapsedMs -
+                    rejectedAt >=
+                    CONTENT_REQUEST_TTL_MS
+            ) {
+                return@synchronized null
+            }
+
+            operation.retryable = false
+            receipt.manualRetryUsed = true
+            val nextOperationId =
+                beginLocked(
+                    TYPE_APP_COMMAND,
+                    target,
+                    command
+                )
+            val next =
+                operations[nextOperationId]
+                    ?: return@synchronized null
+            val now =
+                System.currentTimeMillis()
+            next.state =
+                STATE_DISPATCHED
+            next.updatedAtMs =
+                now
+            next.message =
+                "lesson_replay"
+            next.detailsJson =
+                lessonReplayDetailsJson(
+                    target,
+                    command,
+                    requestId,
+                    operationId
+                )
+            receipt.operationId =
+                nextOperationId
+            receipt.ackStatus = ""
+            receipt.rejectedAtElapsedMs =
+                null
+            latestAppCommandRequestId =
+                requestId
+            LessonReplay(
+                nextOperationId,
+                receipt.payload
+            )
+        }
+
     fun cancel(
         operationId: String,
         message: String = "cancelled"
-    ) = synchronized(lock) {
-        val operation =
-            operations[operationId]
-                ?: return@synchronized
-        if (isTerminalState(operation.state)) {
-            return@synchronized
+    ) {
+        var completions =
+            emptyList<CountDownLatch>()
+        synchronized(lock) {
+            val operation =
+                operations[operationId]
+                    ?: return
+            if (
+                isTerminalState(
+                    operation.state
+                )
+            ) {
+                return
+            }
+            cancelOperationStateOnlyLocked(
+                operation,
+                message
+            )
+            revokeReceiptsForOperationLocked(
+                operationId,
+                message
+            )
+            if (
+                operation.type ==
+                    TYPE_LAUNCH
+            ) {
+                completions =
+                    allDispatchCompletionsLocked()
+            }
         }
-        cancelOperationStateOnlyLocked(
-            operation,
-            message
+        awaitDispatchCompletions(
+            completions
         )
-        revokeReceiptsForOperationLocked(
-            operationId,
-            message
-        )
+    }
+
+    private fun allDispatchCompletionsLocked(
+        keepOperationId: String = ""
+    ): List<CountDownLatch> {
+        return appCommandDispatchCompletions
+            .asSequence()
+            .filter {
+                it.key != keepOperationId
+            }
+            .map {
+                it.value
+            }
+            .distinct()
+            .toList()
+    }
+
+    private fun targetDispatchCompletionsLocked(
+        target: String
+    ): List<CountDownLatch> {
+        return appCommandDispatchCompletions
+            .asSequence()
+            .filter {
+                operations[it.key]
+                    ?.target
+                    ?.equals(
+                        target,
+                        ignoreCase = true
+                    ) == true
+            }
+            .map {
+                it.value
+            }
+            .distinct()
+            .toList()
+    }
+
+    private fun awaitDispatchCompletions(
+        completions: List<CountDownLatch>
+    ) {
+        completions.forEach {
+            it.await()
+        }
     }
 
     fun stateOf(operationId: String): String? = synchronized(lock) {
         operations[operationId]?.state
+    }
+
+    fun messageOf(
+        operationId: String
+    ): String? = synchronized(lock) {
+        operations[operationId]
+            ?.message
     }
 
     // Only successful or still-live launches are eligible within the existing time window.
@@ -447,10 +879,17 @@ object AgentOperationStore {
                         DISPATCH_PENDING
                     )
                 }
-        gate.compareAndSet(
-            DISPATCH_PENDING,
-            DISPATCH_RESERVED
-        )
+        if (
+            !gate.compareAndSet(
+                DISPATCH_PENDING,
+                DISPATCH_RESERVED
+            )
+        ) {
+            return@synchronized false
+        }
+        appCommandDispatchCompletions[operationId] =
+            CountDownLatch(1)
+        true
     }
 
     fun confirmAppCommandDispatch(
@@ -472,17 +911,33 @@ object AgentOperationStore {
     fun finishAppCommandDispatch(
         operationId: String
     ) {
-        val gate =
+        val completion =
             synchronized(lock) {
-                appCommandDispatchGates[
-                    operationId
-                ]
+                val operation =
+                    operations[operationId]
+                val gate =
+                    appCommandDispatchGates[
+                        operationId
+                    ]
+                if (
+                    operation == null ||
+                    isTerminalState(
+                        operation.state
+                    )
+                ) {
+                    gate?.set(
+                        DISPATCH_CANCELLED
+                    )
+                } else {
+                    gate?.compareAndSet(
+                        DISPATCH_CONFIRMED,
+                        DISPATCH_PENDING
+                    )
+                }
+                appCommandDispatchCompletions
+                    .remove(operationId)
             }
-            ?: return
-        gate.compareAndSet(
-            DISPATCH_CONFIRMED,
-            DISPATCH_PENDING
-        )
+        completion?.countDown()
     }
 
     fun getJson(operationId: String): JSONObject? = synchronized(lock) {
@@ -584,8 +1039,75 @@ object AgentOperationStore {
 
     fun cancelPendingLaunches(
         message: String = "superseded_by_new_launch"
-    ) = synchronized(lock) {
-        cancelPendingLaunchesLocked(message)
+    ) {
+        var completions =
+            emptyList<CountDownLatch>()
+        synchronized(lock) {
+            cancelPendingLaunchesLocked(
+                message
+            )
+            completions =
+                allDispatchCompletionsLocked()
+        }
+        awaitDispatchCompletions(
+            completions
+        )
+    }
+
+    fun commitLaunchSelection(
+        operationId: String,
+        message: String = "superseded_by_new_launch"
+    ): Boolean {
+        var completions =
+            emptyList<CountDownLatch>()
+        val committed =
+            synchronized(lock) {
+            val operation =
+                    operations[operationId]
+                        ?: return@synchronized false
+            if (
+                operation.type !=
+                    TYPE_LAUNCH ||
+                isTerminalState(
+                    operation.state
+                )
+            ) {
+                return@synchronized false
+            }
+            val requestId =
+                launchReceipts
+                    .entries
+                    .firstOrNull {
+                        it.value.operationId ==
+                            operationId
+                    }
+                    ?.key
+                    .orEmpty()
+            val keepAppOperationId =
+                appCommandReceipts[
+                    requestId
+                ]?.operationId
+                    .orEmpty()
+
+            cancelPendingLaunchesExceptLocked(
+                operationId,
+                message
+            )
+            cancelPendingAppCommandsExceptLocked(
+                keepAppOperationId,
+                message,
+                requestId
+            )
+            completions =
+                allDispatchCompletionsLocked(
+                    keepAppOperationId
+                )
+            true
+            }
+        awaitDispatchCompletions(
+            completions
+        )
+        return committed
     }
 
     private fun cancelPendingLaunchesLocked(
@@ -607,56 +1129,116 @@ object AgentOperationStore {
         }
     }
 
-    fun cancelPendingAppCommandsExcept(
+    private fun cancelPendingLaunchesExceptLocked(
         keepOperationId: String,
-        message: String = "superseded_by_new_content"
-    ): List<String> = synchronized(lock) {
-        cancelPendingAppCommandsExceptLocked(
-            keepOperationId,
-            message
-        )
-    }
-
-    fun cancelPendingAppCommandsForTarget(
-        target: String,
         message: String
-    ): List<String> = synchronized(lock) {
-        val cancelled = mutableListOf<String>()
+    ) {
         operations.values.forEach { operation ->
             if (
-                operation.type == TYPE_APP_COMMAND &&
-                operation.target.equals(
-                    target,
-                    ignoreCase = true
-                ) &&
-                !isTerminalState(operation.state)
+                operation.type ==
+                    TYPE_LAUNCH &&
+                operation.id !=
+                    keepOperationId &&
+                !isTerminalState(
+                    operation.state
+                )
             ) {
                 cancelOperationStateOnlyLocked(
                     operation,
                     message
                 )
-                cancelled.add(operation.id)
             }
         }
-        revokeReceiptsForTargetLocked(
-            target,
-            message
+    }
+
+    fun cancelPendingAppCommandsExcept(
+        keepOperationId: String,
+        message: String = "superseded_by_new_content"
+    ): List<String> {
+        var completions =
+            emptyList<CountDownLatch>()
+        val cancelled =
+            synchronized(lock) {
+                cancelPendingAppCommandsExceptLocked(
+                    keepOperationId,
+                    message
+                ).also {
+                    completions =
+                        allDispatchCompletionsLocked(
+                            keepOperationId
+                        )
+                }
+            }
+        awaitDispatchCompletions(
+            completions
+        )
+        return cancelled
+    }
+
+    fun cancelPendingAppCommandsForTarget(
+        target: String,
+        message: String
+    ): List<String> {
+        var completions =
+            emptyList<CountDownLatch>()
+        val cancelled =
+            synchronized(lock) {
+                val result =
+                    mutableListOf<String>()
+                operations.values.forEach { operation ->
+                    if (
+                        operation.type == TYPE_APP_COMMAND &&
+                        operation.target.equals(
+                            target,
+                            ignoreCase = true
+                        ) &&
+                        !isTerminalState(operation.state)
+                    ) {
+                        cancelOperationStateOnlyLocked(
+                            operation,
+                            message
+                        )
+                        result.add(operation.id)
+                    }
+                }
+                revokeReceiptsForTargetLocked(
+                    target,
+                    message
+                )
+                completions =
+                    targetDispatchCompletionsLocked(
+                        target
+                    )
+                result
+            }
+        awaitDispatchCompletions(
+            completions
         )
         return cancelled
     }
 
     fun cancelPendingAppCommands(
         message: String
-    ): List<String> = synchronized(lock) {
+    ): List<String> {
+        var completions =
+            emptyList<CountDownLatch>()
         val cancelled =
-            cancelPendingAppCommandsExceptLocked(
-                "",
-                message
-            )
-        revokeAllContentReceiptsLocked(
-            message
+            synchronized(lock) {
+                cancelPendingAppCommandsExceptLocked(
+                    "",
+                    message
+                ).also {
+                    revokeAllContentReceiptsLocked(
+                        message
+                    )
+                    completions =
+                        allDispatchCompletionsLocked()
+                }
+            }
+        awaitDispatchCompletions(
+            completions
         )
-        cancelled
+        return cancelled
     }
 
     private fun cancelPendingAppCommandsExceptLocked(
@@ -689,21 +1271,39 @@ object AgentOperationStore {
     fun cancelPendingLaunchForPackage(
         packageName: String,
         message: String = "launch_cancelled_by_stop"
-    ) = synchronized(lock) {
-        operations.values.forEach { operation ->
-            if (operation.type == TYPE_LAUNCH &&
-                operation.target.equals(packageName, ignoreCase = true) &&
-                !isTerminalState(operation.state)
-            ) {
-                cancelOperationStateOnlyLocked(
-                    operation,
-                    message
-                )
+    ) {
+        var completions =
+            emptyList<CountDownLatch>()
+        synchronized(lock) {
+            operations.values.forEach { operation ->
+                if (
+                    operation.type ==
+                        TYPE_LAUNCH &&
+                    operation.target.equals(
+                        packageName,
+                        ignoreCase = true
+                    ) &&
+                    !isTerminalState(
+                        operation.state
+                    )
+                ) {
+                    cancelOperationStateOnlyLocked(
+                        operation,
+                        message
+                    )
+                }
             }
+            revokeReceiptsForTargetLocked(
+                packageName,
+                message
+            )
+            completions =
+                targetDispatchCompletionsLocked(
+                    packageName
+                )
         }
-        revokeReceiptsForTargetLocked(
-            packageName,
-            message
+        awaitDispatchCompletions(
+            completions
         )
     }
 
@@ -736,6 +1336,127 @@ object AgentOperationStore {
                     operationId
                 ]?.set(DISPATCH_CANCELLED)
             }
+        }
+
+    }
+
+    private fun setOperationStateLocked(
+        operation: MutableOperation,
+        state: String,
+        message: String,
+        retryable: Boolean,
+        detailsJson: String
+    ) {
+        val now =
+            System.currentTimeMillis()
+        operation.state =
+            state
+        operation.updatedAtMs =
+            now
+        operation.retryable =
+            retryable
+        operation.message =
+            message
+        operation.detailsJson =
+            detailsJson
+        if (isTerminalState(state)) {
+            operation.completedAtMs =
+                now
+            if (
+                operation.type ==
+                    TYPE_APP_COMMAND
+            ) {
+                appCommandDispatchGates[
+                    operation.id
+                ]?.set(
+                    DISPATCH_CANCELLED
+                )
+            }
+        }
+    }
+
+    private fun lessonAckDetailsJson(
+        packageName: String,
+        command: String,
+        requestId: String,
+        ackStatus: String,
+        ackMessage: String,
+        manualLessonRetry: Boolean
+    ): String {
+        return "{" +
+            "\"packageName\":${jsonString(packageName)}," +
+            "\"command\":${jsonString(command)}," +
+            "\"requestId\":${jsonString(requestId)}," +
+            "\"ackStatus\":${jsonString(ackStatus)}," +
+            "\"ackMessage\":${jsonString(ackMessage)}," +
+            "\"receiptVersion\":\"1\"," +
+            "\"manualLessonRetry\":$manualLessonRetry" +
+            "}"
+    }
+
+    private fun lessonReplayDetailsJson(
+        packageName: String,
+        command: String,
+        requestId: String,
+        originalOperationId: String
+    ): String {
+        return "{" +
+            "\"packageName\":${jsonString(packageName)}," +
+            "\"command\":${jsonString(command)}," +
+            "\"requestId\":${jsonString(requestId)}," +
+            "\"originalOperationId\":" +
+                jsonString(originalOperationId) +
+                "," +
+            "\"manualLessonRetry\":true," +
+            "\"receiptVersion\":\"1\"" +
+            "}"
+    }
+
+    private fun jsonString(
+        value: String
+    ): String {
+        return buildString {
+            append('"')
+            value.forEach { character ->
+                when (character) {
+                    '"' ->
+                        append("\\\"")
+                    '\\' ->
+                        append("\\\\")
+                    '\b' ->
+                        append("\\b")
+                    '\u000c' ->
+                        append("\\f")
+                    '\n' ->
+                        append("\\n")
+                    '\r' ->
+                        append("\\r")
+                    '\t' ->
+                        append("\\t")
+                    else -> {
+                        if (
+                            character.code <
+                                0x20
+                        ) {
+                            append("\\u")
+                            append(
+                                character
+                                    .code
+                                    .toString(16)
+                                    .padStart(
+                                        4,
+                                        '0'
+                                    )
+                            )
+                        } else {
+                            append(
+                                character
+                            )
+                        }
+                    }
+                }
+            }
+            append('"')
         }
     }
 
@@ -983,7 +1704,13 @@ object AgentOperationStore {
         val iterator = operations.entries.iterator()
         while (operations.size > MAX_OPERATIONS && iterator.hasNext()) {
             val entry = iterator.next()
-            if (isTerminalState(entry.value.state)) {
+            if (
+                isTerminalState(
+                    entry.value.state
+                ) &&
+                !appCommandDispatchCompletions
+                    .containsKey(entry.key)
+            ) {
                 appCommandDispatchGates.remove(
                     entry.key
                 )
@@ -992,7 +1719,13 @@ object AgentOperationStore {
         }
 
         while (operations.size > MAX_OPERATIONS) {
-            val firstKey = operations.keys.firstOrNull() ?: break
+            val firstKey =
+                operations.keys
+                    .firstOrNull {
+                        !appCommandDispatchCompletions
+                            .containsKey(it)
+                    }
+                    ?: break
             operations.remove(firstKey)
             appCommandDispatchGates.remove(
                 firstKey
