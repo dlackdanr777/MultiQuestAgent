@@ -66,7 +66,6 @@ object AgentCommandHandler {
     private const val APP_COMMAND_DEFAULT_RETRY_COUNT = 4
     private const val APP_COMMAND_DEFAULT_RETRY_INTERVAL_MS = 700
     private const val APP_COMMAND_ACK_GRACE_MS = 3_000L
-    private const val APP_COMMAND_REQUEST_TTL_MS = 60_000L
     private const val MAX_REQUEST_ID_LENGTH = 160
 
     const val ACTION_STORYWING_STOP =
@@ -136,23 +135,18 @@ object AgentCommandHandler {
             setRemoveOnCancelPolicy(true)
         }
 
-    private data class AppCommandRequestEntry(
-        val operationId: String,
-        val expiresAtElapsedMs: Long
-    )
-
     private data class StopAllReservation(
         val operationId: String,
         val sequenceGeneration: Long,
         val reused: Boolean
     )
 
-    private val appCommandRequestLock = Any()
-    private val appCommandRequests =
-        LinkedHashMap<String, AppCommandRequestEntry>()
-
     private val launchDispatchGeneration =
         AtomicLong(0L)
+
+    @Volatile
+    private var unsentLaunch:
+            LaunchDispatchFence.Receipt? = null
 
     private val launchRequestLock =
         Any()
@@ -254,6 +248,11 @@ object AgentCommandHandler {
         return try {
             when (path) {
                 "/command/launch" -> handleLaunch(context, body)
+                "/command/retryFailedLaunch" ->
+                    handleFailedLaunchRetry(
+                        context,
+                        body
+                    )
                 "/command/stop" -> handleStop(context, body)
                 "/command/stopAllStoryWing" ->
                     handleStopAllStoryWing(context, body)
@@ -377,9 +376,75 @@ object AgentCommandHandler {
         }
     }
 
-    private fun handleLaunch(
+    private fun handleFailedLaunchRetry(
         context: Context,
         body: String
+    ): AgentCommandResult {
+        val json =
+            parseBody(body)
+                ?: return invalidJson()
+        val failedOperationId =
+            json.opt("failedOperationId")
+                as? String
+                ?: return invalidJson()
+        val packageName =
+            json.opt("packageName")
+                as? String
+                ?: return invalidJson()
+        val expectedDeviceId =
+            json.opt("expectedDeviceId")
+                as? String
+                ?: return invalidJson()
+        if (
+            expectedDeviceId.isBlank() ||
+            !expectedDeviceId.equals(
+                AgentStatus.deviceId(context),
+                ignoreCase = true
+            )
+        ) {
+            return error(
+                "device_identity_mismatch",
+                "Device changed",
+                409
+            )
+        }
+        if (
+            failedOperationId.isBlank() ||
+            packageName.isBlank() ||
+            packageName != packageName.trim()
+        ) {
+            return invalidJson()
+        }
+
+        val safe =
+            JSONObject()
+                .put(
+                    "packageName",
+                    packageName
+                )
+                .put(
+                    "fastDispatch",
+                    true
+                )
+                .put(
+                    "forceRestart",
+                    false
+                )
+                .put(
+                    "stopOthers",
+                    false
+                )
+        return handleLaunch(
+            context,
+            safe.toString(),
+            failedOperationId
+        )
+    }
+
+    private fun handleLaunch(
+        context: Context,
+        body: String,
+        retryOf: String? = null
     ): AgentCommandResult {
         val json = parseBody(body) ?: return invalidJson()
 
@@ -441,11 +506,39 @@ object AgentCommandHandler {
         val focusGuard =
             false
 
-        val extrasJson =
+        val extrasObject =
             json.optJSONObject("extras")
-                ?.toString()
+        if (
+            json.has("extras") &&
+            extrasObject == null
+        ) {
+            return error(
+                "bad_request",
+                "extras must be an object",
+                400
+            )
+        }
+        val rawContentRequestId =
+            extrasObject
+                ?.opt("requestId")
+        if (
+            rawContentRequestId != null &&
+            !isValidContentRequestId(
+                rawContentRequestId
+            )
+        ) {
+            return error(
+                "invalid_request_id",
+                "Invalid content requestId",
+                400
+            )
+        }
         val contentRequestId =
-            requestIdFromPayload(extrasJson)
+            rawContentRequestId
+                as? String
+                ?: ""
+        val extrasJson =
+            extrasObject?.toString()
 
         if (packageName.isBlank()) {
             return error(
@@ -454,8 +547,6 @@ object AgentCommandHandler {
                 400
             )
         }
-
-        supersedePendingAppCommands(contentRequestId)
 
         /*
          * 빠른 전체 실행에서 첫 번째 후보가 설치되지 않은 경우
@@ -505,6 +596,8 @@ object AgentCommandHandler {
             launchRequestLock
         ) {
             val duplicate =
+                retryOf == null &&
+                contentRequestId.isBlank() &&
                 lastLaunchOperationId.isNotBlank() &&
                         AgentOperationStore.canMergeLaunch(lastLaunchOperationId) &&
                         lastLaunchPackageName.equals(
@@ -544,6 +637,199 @@ object AgentCommandHandler {
             }
         }
 
+        var admittedContentOperationId =
+            ""
+        val expectedLaunchGeneration =
+            launchDispatchGeneration.get()
+        if (contentRequestId.isNotBlank()) {
+            val admission =
+                AgentOperationStore
+                .admitContentLaunch(
+                    requestId =
+                        contentRequestId,
+                    target = packageName,
+                    payloadFingerprint =
+                        JSONObject()
+                            .put(
+                                "activityName",
+                                activityName
+                            )
+                            .put(
+                                "forceRestart",
+                                forceRestart
+                            )
+                            .put(
+                                "stopOthers",
+                                stopOthers
+                            )
+                            .put(
+                                "fastDispatch",
+                                fastDispatch
+                            )
+                            .put(
+                                "extras",
+                                extrasObject
+                                    ?: JSONObject()
+                            )
+                            .toString(),
+                    reason =
+                        when {
+                            fastDispatch ->
+                                "HTTP_LAUNCH_FAST"
+                            forceRestart ->
+                                "HTTP_LAUNCH_FORCE_RESTART"
+                            else ->
+                                "HTTP_LAUNCH"
+                        },
+                    nowElapsedMs =
+                        nowElapsedMs
+                )
+            when (
+                admission.state
+            ) {
+                AgentOperationStore
+                .ContentAdmissionState.NEW -> {
+                admittedContentOperationId =
+                    admission.operationId
+                }
+                AgentOperationStore
+                .ContentAdmissionState.DUPLICATE -> {
+                return accepted(
+                    operationId =
+                        admission.operationId,
+                    extra = JSONObject()
+                        .put(
+                            "packageName",
+                            packageName
+                        )
+                        .put(
+                            "requestId",
+                            contentRequestId
+                        )
+                        .put(
+                            "duplicateMerged",
+                            true
+                        )
+                        .put(
+                            "launchMode",
+                            "VRSHELL_NATIVE"
+                        )
+                )
+                }
+                AgentOperationStore
+                .ContentAdmissionState.CONFLICT -> {
+                return error(
+                    "request_id_conflict",
+                    "The content requestId is bound to another request",
+                    409,
+                    admission.operationId
+                )
+                }
+                AgentOperationStore
+                .ContentAdmissionState.STALE -> {
+                return error(
+                    "stale_content_request",
+                    "The content request is no longer current",
+                    409,
+                    admission.operationId
+                )
+                }
+            }
+        }
+
+        val retryGeneration =
+            if (retryOf == null) {
+                null
+            } else {
+                val receipt =
+                    unsentLaunch
+                if (receipt == null) {
+                    return error(
+                        "stale_launch_retry",
+                        "No launch receipt",
+                        409
+                    )
+                }
+                val claimed =
+                    AgentOperationStore
+                        .claimLatestUnsentLaunch(
+                            retryOf,
+                            packageName
+                        ) {
+                            val now =
+                                SystemClock
+                                    .elapsedRealtime()
+                            now >=
+                                stopBarrierUntilElapsedMs
+                                    .get() &&
+                                receipt.claim(
+                                    retryOf,
+                                    packageName,
+                                    now,
+                                    launchDispatchGeneration
+                                )
+                        }
+                if (!claimed) {
+                    return error(
+                        "stale_launch_retry",
+                        "Launch no longer eligible",
+                        409
+                    )
+                }
+                receipt.claimedVersion()
+            }
+
+        val generation =
+            retryGeneration
+                ?: run {
+                    val next =
+                        expectedLaunchGeneration +
+                            1L
+                    if (
+                        !launchDispatchGeneration
+                            .compareAndSet(
+                                expectedLaunchGeneration,
+                                next
+                            )
+                    ) {
+                        if (
+                            admittedContentOperationId
+                                .isNotBlank()
+                        ) {
+                            AgentOperationStore
+                                .cancel(
+                                    admittedContentOperationId,
+                                    "content_request_superseded"
+                                )
+                        }
+                        return error(
+                            "stale_launch_request",
+                            "A newer command superseded this launch",
+                            409
+                        )
+                    }
+                    next
+                }
+        if (
+            generation !=
+                launchDispatchGeneration.get()
+        ) {
+            if (
+                admittedContentOperationId
+                    .isNotBlank()
+            ) {
+                AgentOperationStore.cancel(
+                    admittedContentOperationId,
+                    "content_request_superseded"
+                )
+            }
+            return error(
+                "stale_launch_retry",
+                "Superseded launch",
+                409
+            )
+        }
+
         /*
          * 과거 STOP/STOP_ALL에서 Main Looper에 예약한 Agent UI hide 작업을 무효화합니다.
          *
@@ -565,12 +851,14 @@ object AgentCommandHandler {
             "superseded_by_new_launch_request"
         )
 
-        AgentOperationStore
-            .cancelPendingLaunches()
-
-        val generation =
-            launchDispatchGeneration
-                .incrementAndGet()
+        if (
+            admittedContentOperationId
+                .isBlank() &&
+            retryOf == null
+        ) {
+            AgentOperationStore
+                .cancelPendingLaunches()
+        }
 
         AppLaunchGuard.begin(
             packageName,
@@ -578,21 +866,24 @@ object AgentCommandHandler {
         )
 
         val operationId =
-            AgentOperationStore.begin(
-                type =
-                    AgentOperationStore
-                        .TYPE_LAUNCH,
-                target = packageName,
-                reason =
-                    when {
-                        fastDispatch ->
-                            "HTTP_LAUNCH_FAST"
-                        forceRestart ->
-                            "HTTP_LAUNCH_FORCE_RESTART"
-                        else ->
-                            "HTTP_LAUNCH"
-                    }
-            )
+            admittedContentOperationId
+                .ifBlank {
+                    AgentOperationStore.begin(
+                        type =
+                            AgentOperationStore
+                                .TYPE_LAUNCH,
+                        target = packageName,
+                        reason =
+                            when {
+                                fastDispatch ->
+                                    "HTTP_LAUNCH_FAST"
+                                forceRestart ->
+                                    "HTTP_LAUNCH_FORCE_RESTART"
+                                else ->
+                                    "HTTP_LAUNCH"
+                            }
+                    )
+                }
 
         synchronized(
             launchRequestLock
@@ -652,10 +943,31 @@ object AgentCommandHandler {
                             }
                         }
 
+                val fence =
+                    if (
+                        !forceRestart &&
+                        !stopOthers &&
+                        activityName ==
+                            DEFAULT_UNITY_ACTIVITY &&
+                        (
+                            taskExtras == null ||
+                                taskExtras.length() == 0
+                            )
+                    ) {
+                        LaunchDispatchFence(
+                            launchDispatchGeneration,
+                            generation
+                        )
+                    } else {
+                        null
+                    }
+
                 val launched =
                     performLaunchDispatch(
                         context =
                             context.applicationContext,
+                        operationId =
+                            operationId,
                         packageName =
                             packageName,
                         activityName =
@@ -671,9 +983,14 @@ object AgentCommandHandler {
                         stopRetryIntervalMs =
                             stopRetryIntervalMs,
                         expectedGeneration =
-                            generation
+                            generation,
+                        dispatchFence =
+                            fence
                     )
 
+                val notSent =
+                    !launched &&
+                        fence?.cancelBeforeSend() == true
                 finalizeLaunchDispatch(
                     context =
                         context.applicationContext,
@@ -688,7 +1005,10 @@ object AgentCommandHandler {
                     launched =
                         launched,
                     expectedGeneration =
-                        generation
+                        generation,
+                    retryAllowed =
+                        notSent &&
+                            retryOf == null
                 )
             }
 
@@ -731,6 +1051,8 @@ object AgentCommandHandler {
         val launched =
             performLaunchDispatch(
                 context = context,
+                operationId =
+                    operationId,
                 packageName = packageName,
                 activityName = activityName,
                 extras = extras,
@@ -740,7 +1062,8 @@ object AgentCommandHandler {
                 stopRetryIntervalMs =
                     stopRetryIntervalMs,
                 expectedGeneration =
-                    generation
+                    generation,
+                dispatchFence = null
             )
 
         finalizeLaunchDispatch(
@@ -757,7 +1080,8 @@ object AgentCommandHandler {
             launched =
                 launched,
             expectedGeneration =
-                generation
+                generation,
+            retryAllowed = false
         )
 
         if (!launched) {
@@ -799,6 +1123,7 @@ object AgentCommandHandler {
 
     private fun performLaunchDispatch(
         context: Context,
+        operationId: String,
         packageName: String,
         activityName: String,
         extras: JSONObject?,
@@ -806,11 +1131,16 @@ object AgentCommandHandler {
         stopOthers: Boolean,
         stopRetryCount: Int,
         stopRetryIntervalMs: Int,
-        expectedGeneration: Long
+        expectedGeneration: Long,
+        dispatchFence:
+            LaunchDispatchFence? = null
     ): Boolean {
         if (
             expectedGeneration !=
-            launchDispatchGeneration.get()
+                launchDispatchGeneration.get() ||
+            !AgentOperationStore.isPending(
+                operationId
+            )
         ) {
             return false
         }
@@ -836,7 +1166,10 @@ object AgentCommandHandler {
         return appCommandLock.withLock {
             if (
                 expectedGeneration !=
-                launchDispatchGeneration.get()
+                    launchDispatchGeneration.get() ||
+                !AgentOperationStore.isPending(
+                    operationId
+                )
             ) {
                 return@withLock false
             }
@@ -864,7 +1197,10 @@ object AgentCommandHandler {
              */
             if (
                 expectedGeneration !=
-                launchDispatchGeneration.get()
+                    launchDispatchGeneration.get() ||
+                !AgentOperationStore.isPending(
+                    operationId
+                )
             ) {
                 return@withLock false
             }
@@ -878,7 +1214,9 @@ object AgentCommandHandler {
                 packageName = packageName,
                 activityName = activityName,
                 extras = extras,
-                forceRestart = forceRestart
+                forceRestart = forceRestart,
+                dispatchFence =
+                    dispatchFence
             )
         }
     }
@@ -890,7 +1228,8 @@ object AgentCommandHandler {
         activityName: String,
         focusGuard: Boolean,
         launched: Boolean,
-        expectedGeneration: Long
+        expectedGeneration: Long,
+        retryAllowed: Boolean = false
     ) {
         val currentGeneration =
             launchDispatchGeneration.get()
@@ -944,6 +1283,14 @@ object AgentCommandHandler {
             return
         }
 
+        if (
+            !AgentOperationStore.isPending(
+                operationId
+            )
+        ) {
+            return
+        }
+
         if (!launched) {
             AppLaunchGuard.clearFor(
                 packageName
@@ -954,12 +1301,6 @@ object AgentCommandHandler {
                 reason = "activity_launch_dispatch_failed"
             )
 
-            AgentOperationStore.fail(
-                operationId,
-                "activity_launch_dispatch_failed",
-                retryable = true
-            )
-
             LastLaunchedAppStore.markClosed(
                 context = context,
                 packageName = packageName,
@@ -967,9 +1308,46 @@ object AgentCommandHandler {
                     "ACTIVITY_LAUNCH_DISPATCH_FAILED"
             )
 
-            clearLaunchDedupe(
-                "activity_launch_dispatch_failed"
-            )
+            synchronized(
+                launchRequestLock
+            ) {
+                if (
+                    lastLaunchOperationId ==
+                    operationId
+                ) {
+                    lastLaunchPackageName =
+                    ""
+                    lastLaunchAcceptedAtElapsedMs =
+                    0L
+                    lastLaunchOperationId =
+                    ""
+                }
+
+                val eligible =
+                    retryAllowed &&
+                    expectedGeneration ==
+                        launchDispatchGeneration
+                            .get()
+                if (eligible) {
+                    unsentLaunch =
+                    LaunchDispatchFence.Receipt(
+                        operationId,
+                        packageName,
+                        expectedGeneration,
+                        SystemClock
+                            .elapsedRealtime()
+                    )
+                }
+                AgentOperationStore.fail(
+                    operationId,
+                    if (eligible) {
+                    "launch_not_sent"
+                    } else {
+                    "activity_launch_dispatch_failed"
+                    },
+                    retryable = true
+                )
+            }
 
             return
         }
@@ -1177,7 +1555,9 @@ object AgentCommandHandler {
         packageName: String,
         activityName: String,
         extras: JSONObject?,
-        forceRestart: Boolean
+        forceRestart: Boolean,
+        dispatchFence:
+            LaunchDispatchFence?
     ): Boolean {
         Log.i(
             TAG,
@@ -1191,7 +1571,9 @@ object AgentCommandHandler {
             context = context,
             packageName = packageName,
             extrasJson = extras?.toString(),
-            reason = "HTTP_LAUNCH"
+            reason = "HTTP_LAUNCH",
+            dispatchFence =
+                dispatchFence
         )
     }
 
@@ -1251,6 +1633,11 @@ object AgentCommandHandler {
             packageName,
             "launch_cancelled_by_stop"
         )
+        AgentOperationStore
+            .cancelPendingAppCommandsForTarget(
+                packageName,
+                "app_command_cancelled_by_stop"
+            )
         AppLaunchGuard.clearFor(packageName)
 
         val operationId = AgentOperationStore.begin(
@@ -1561,6 +1948,10 @@ object AgentCommandHandler {
         AgentOperationStore.cancelPendingLaunches(
             "launch_cancelled_by_stop_all"
         )
+        AgentOperationStore
+            .cancelPendingAppCommands(
+                "app_command_cancelled_by_stop_all"
+            )
         AppLaunchGuard.clear()
 
         /*
@@ -2534,10 +2925,21 @@ object AgentCommandHandler {
             ?: json.optJSONObject("args")
             ?: JSONObject()
 
-        val requestId = json
-            .optString("requestId", "")
-            .trim()
-            .take(MAX_REQUEST_ID_LENGTH)
+        val rawRequestId =
+            json.opt("requestId")
+        if (
+            !isValidContentRequestId(
+                rawRequestId
+            )
+        ) {
+            return error(
+                "invalid_request_id",
+                "Invalid content requestId",
+                400
+            )
+        }
+        val requestId =
+            rawRequestId as String
 
         val retryCount = clampRetryCount(
             json.optInt(
@@ -2587,9 +2989,49 @@ object AgentCommandHandler {
             )
         }
 
-        findExistingAppCommandOperation(requestId)?.let { existingOperationId ->
+        val admission =
+            AgentOperationStore
+                .admitAppCommand(
+                    requestId = requestId,
+                    target = packageName,
+                    command = command,
+                    payloadFingerprint =
+                        payload.toString(),
+                    nowElapsedMs =
+                        SystemClock.elapsedRealtime()
+                )
+        if (
+            admission.state ==
+                AgentOperationStore
+                    .ContentAdmissionState.CONFLICT
+        ) {
+            return error(
+                "request_id_conflict",
+                "The requestId is already bound to another content request",
+                409,
+                admission.operationId
+            )
+        }
+        if (
+            admission.state ==
+                AgentOperationStore
+                    .ContentAdmissionState.STALE
+        ) {
+            return error(
+                "stale_content_request",
+                "The content request was cancelled",
+                409,
+                admission.operationId
+            )
+        }
+        if (
+            admission.state ==
+                AgentOperationStore
+                    .ContentAdmissionState.DUPLICATE
+        ) {
             return accepted(
-                operationId = existingOperationId,
+                operationId =
+                    admission.operationId,
                 extra = JSONObject()
                     .put("packageName", packageName)
                     .put("command", command)
@@ -2598,18 +3040,8 @@ object AgentCommandHandler {
             )
         }
 
-        supersedePendingAppCommands(requestId)
-
-        val operationId = AgentOperationStore.begin(
-            type = AgentOperationStore.TYPE_APP_COMMAND,
-            target = packageName,
-            reason = command
-        )
-
-        rememberAppCommandRequest(
-            requestId = requestId,
-            operationId = operationId
-        )
+        val operationId =
+            admission.operationId
 
         AgentOperationStore.markDispatched(
             operationId = operationId,
@@ -2783,6 +3215,15 @@ object AgentCommandHandler {
         attemptIndex: Int,
         retryCount: Int
     ): Boolean {
+        if (
+            !AgentOperationStore
+                .tryBeginAppCommandDispatch(
+                    operationId
+                )
+        ) {
+            return false
+        }
+
         return try {
             /*
              * 현장 영어/코딩 앱의 기존 MultiQuestCommandBridge.aar는
@@ -2827,6 +3268,14 @@ object AgentCommandHandler {
                 putJsonExtras(this, payload)
             }
 
+            if (
+                !AgentOperationStore
+                    .confirmAppCommandDispatch(
+                        operationId
+                    )
+            ) {
+                return false
+            }
             context.sendBroadcast(intent)
 
             Log.i(
@@ -2847,114 +3296,28 @@ object AgentCommandHandler {
                 e
             )
             false
-        }
-    }
-
-    private fun findExistingAppCommandOperation(
-        requestId: String
-    ): String? {
-        if (requestId.isBlank()) return null
-
-        val now = SystemClock.elapsedRealtime()
-
-        synchronized(appCommandRequestLock) {
-            pruneAppCommandRequestsLocked(now)
-
-            val entry = appCommandRequests[requestId]
-                ?: return null
-
-            return if (
-                entry.expiresAtElapsedMs > now &&
-                AgentOperationStore.getJson(entry.operationId) != null
-            ) {
-                entry.operationId
-            } else {
-                appCommandRequests.remove(requestId)
-                null
-            }
-        }
-    }
-
-    private fun rememberAppCommandRequest(
-        requestId: String,
-        operationId: String
-    ) {
-        if (requestId.isBlank()) return
-
-        val now = SystemClock.elapsedRealtime()
-
-        synchronized(appCommandRequestLock) {
-            pruneAppCommandRequestsLocked(now)
-
-            appCommandRequests[requestId] = AppCommandRequestEntry(
-                operationId = operationId,
-                expiresAtElapsedMs = now + APP_COMMAND_REQUEST_TTL_MS
-            )
-
-            while (appCommandRequests.size > 100) {
-                val oldestKey = appCommandRequests.keys.firstOrNull()
-                    ?: break
-                appCommandRequests.remove(oldestKey)
-            }
-        }
-    }
-
-    private fun supersedePendingAppCommands(requestId: String) {
-        if (requestId.isBlank()) return
-
-        val keepOperationId =
-            synchronized(appCommandRequestLock) {
-                appCommandRequests[requestId]
-                    ?.operationId
-                    .orEmpty()
-            }
-        val cancelled =
+        } finally {
             AgentOperationStore
-                .cancelPendingAppCommandsExcept(
-                    keepOperationId
+                .finishAppCommandDispatch(
+                    operationId
                 )
-        if (cancelled.isEmpty()) return
-
-        synchronized(appCommandRequestLock) {
-            val cancelledIds = cancelled.toHashSet()
-            val iterator =
-                appCommandRequests.entries.iterator()
-            while (iterator.hasNext()) {
-                if (
-                    iterator
-                        .next()
-                        .value
-                        .operationId in
-                        cancelledIds
-                ) {
-                    iterator.remove()
-                }
-            }
         }
     }
 
-    private fun requestIdFromPayload(
-        payload: String?
-    ): String {
-        if (payload.isNullOrBlank()) return ""
-        return try {
-            JSONObject(payload)
-                .optString("requestId", "")
-                .trim()
-                .take(MAX_REQUEST_ID_LENGTH)
-        } catch (_: Exception) {
-            ""
-        }
-    }
-
-    private fun pruneAppCommandRequestsLocked(now: Long) {
-        val iterator = appCommandRequests.entries.iterator()
-
-        while (iterator.hasNext()) {
-            if (iterator.next().value.expiresAtElapsedMs <= now) {
-                iterator.remove()
+    private fun isValidContentRequestId(
+        value: Any?
+    ): Boolean {
+        val requestId =
+            value as? String
+                ?: return false
+        return requestId.isNotBlank() &&
+            requestId == requestId.trim() &&
+            requestId.length <=
+                MAX_REQUEST_ID_LENGTH &&
+            requestId.none {
+                it.code < 0x20 ||
+                    it.code == 0x7f
             }
-        }
     }
 
     @SuppressLint("WakelockTimeout")

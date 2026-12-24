@@ -274,7 +274,9 @@ class SimpleStatusHttpServer(
                     )
                     if (
                         targetRejected ||
-                        boundRouteRejected
+                        boundRouteRejected ||
+                        path ==
+                            "/command/retryFailedLaunch"
                     ) {
                         writeJsonResponse(
                             socket = socket,

@@ -153,7 +153,9 @@ object QuestVrShellLauncher {
         context: Context,
         packageName: String,
         extrasJson: String? = null,
-        reason: String = ""
+        reason: String = "",
+        dispatchFence:
+            LaunchDispatchFence? = null
     ): Boolean {
         val normalizedPackage =
             packageName.trim()
@@ -222,6 +224,13 @@ object QuestVrShellLauncher {
                      * 과거 종료 버전의 Shield가 남아 있을 때만 제거합니다.
                      * 새 Shield Activity는 생성하지 않습니다.
                      */
+                    if (
+                        dispatchFence != null &&
+                        !dispatchFence.beginSend()
+                    ) {
+                        return@Runnable
+                    }
+
                     IdleShieldActivity
                         .finishCurrentForExternalLaunchNow()
 
