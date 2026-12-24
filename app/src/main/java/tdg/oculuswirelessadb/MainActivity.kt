@@ -16,16 +16,19 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.TypedValue
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.Log
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -35,7 +38,10 @@ import tdg.oculuswirelessadb.agent.AgentNameStore
 import tdg.oculuswirelessadb.agent.AgentOperationStore
 import tdg.oculuswirelessadb.agent.AgentService
 import tdg.oculuswirelessadb.agent.AgentManagementState
-import tdg.oculuswirelessadb.agent.AgentStatus
+import tdg.oculuswirelessadb.agent.AgentButtonLayoutPolicy
+import tdg.oculuswirelessadb.agent.AgentStatusPresentation
+import tdg.oculuswirelessadb.agent.AgentStatusTone
+import tdg.oculuswirelessadb.agent.AgentUiStatusPolicy
 import tdg.oculuswirelessadb.agent.AgentUiState
 import tdg.oculuswirelessadb.agent.CaptureRequestOrigin
 import tdg.oculuswirelessadb.agent.AutoCapturePauseStore
@@ -66,9 +72,6 @@ class MainActivity : AppCompatActivity() {
 
         // 물리적 공간 기록 삭제 화면을 확인하는 동안 자동 캡처 권한창이 다시 전면으로 뜨지 않게 합니다.
         private const val PHYSICAL_SPACE_SETTINGS_SUPPRESS_MS = 10 * 60 * 1000L
-
-        private const val CLOSE_BUTTON_SIZE_PX = 48
-        private const val CLOSE_BUTTON_MARGIN_PX = 14
 
         private var currentRef: WeakReference<MainActivity>? = null
         private val companionHandler = Handler(Looper.getMainLooper())
@@ -384,7 +387,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private lateinit var statusTextView: TextView
+    private lateinit var deviceNameTextView: TextView
+    private lateinit var managerStatusTextView: TextView
+    private lateinit var captureStatusTextView: TextView
     private lateinit var nameInput: EditText
     private lateinit var retryConnectionButton: Button
     private lateinit var projectionManager: MediaProjectionManager
@@ -1174,15 +1179,93 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
+        val buttonContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(12)
+            }
+        }
+
+        val manualStartButton = createStyledButton("수동 시작") {
+            requestScreenCapturePermission()
+        }
+        val restartButton = createStyledButton("송출 재시작") {
+            forceRestartStreaming()
+        }.apply {
+            setTextColor(Color.parseColor("#1976D2"))
+        }
+        val stopButton = createStyledButton("송출 중지") {
+            stopStreamingManually()
+        }.apply {
+            setTextColor(Color.RED)
+        }
+        retryConnectionButton =
+            createStyledButton("연결 재시도") {
+                retryManagementConnection()
+            }.apply {
+                setTextColor(Color.parseColor("#1976D2"))
+            }
+        val spaceSettingsButton =
+            createStyledButton("방 데이터 설정") {
+                openPhysicalSpaceHistorySettingsFromButton()
+            }.apply {
+                setTextColor(Color.parseColor("#D84315"))
+                contentDescription =
+                    "Meta Quest 물리적 공간 기록 삭제 설정 열기"
+            }
+        val batteryButton =
+            createStyledButton("배터리 설정") {
+                ensureBatteryOptimized()
+            }
+        val hideButton =
+            createStyledButton("창 숨기기") {
+                hideAgentUiToBackground()
+            }.apply {
+                setTextColor(Color.parseColor("#555555"))
+            }
+        val actionButtons = listOf(
+            manualStartButton,
+            restartButton,
+            stopButton,
+            retryConnectionButton,
+            spaceSettingsButton,
+            batteryButton,
+            hideButton
+        )
+
+        buttonContainer.addOnLayoutChangeListener {
+                _,
+                left,
+                _,
+                right,
+                _,
+                oldLeft,
+                _,
+                oldRight,
+                _ ->
+            if (
+                right - left != oldRight - oldLeft &&
+                right > left
+            ) {
+                updateButtonLayout(buttonContainer, actionButtons)
+            }
+        }
+        buttonContainer.post {
+            updateButtonLayout(buttonContainer, actionButtons)
+        }
+
         val mainLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(64, 64, 64, 64)
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(16), dp(16), dp(16), dp(48))
             setBackgroundColor(Color.parseColor("#F5F5F5"))
 
             addView(TextView(this@MainActivity).apply {
                 text = "MultiQuest Agent"
-                textSize = 22f
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
                 setTextColor(Color.BLACK)
@@ -1216,56 +1299,30 @@ class MainActivity : AppCompatActivity() {
             }
             addView(nameInput)
 
-            statusTextView = TextView(this@MainActivity).apply {
-                text = "상태 확인 중..."
-                textSize = 16f
-                gravity = Gravity.CENTER
-                setPadding(0, 30, 0, 30)
-                setTextColor(Color.BLACK)
+            val statusSection = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(0, dp(12), 0, dp(12))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
             }
-            addView(statusTextView)
 
-            retryConnectionButton =
-                createStyledButton("연결 다시 시도") {
-                    retryManagementConnection()
-                }.apply {
-                    setTextColor(Color.parseColor("#1976D2"))
+            deviceNameTextView =
+                createStatusTextView(Color.BLACK).also {
+                    statusSection.addView(it)
                 }
-            addView(retryConnectionButton)
-
-            addView(createStyledButton("수동 시작") {
-                requestScreenCapturePermission()
-            })
-
-            addView(createStyledButton("송출 재시작") {
-                forceRestartStreaming()
-            }.apply {
-                setTextColor(Color.parseColor("#1976D2"))
-            })
-
-            addView(createStyledButton("송출 중지") {
-                stopStreamingManually()
-            }.apply {
-                setTextColor(Color.RED)
-            })
-
-            addView(createStyledButton("배터리 최적화 제외 설정") {
-                ensureBatteryOptimized()
-            })
-
-            // 공간 데이터 삭제 관련 설정은 일반 송출 제어 버튼 아래에 배치합니다.
-            addView(createStyledButton("방 데이터 삭제 설정 열기") {
-                openPhysicalSpaceHistorySettingsFromButton()
-            }.apply {
-                setTextColor(Color.parseColor("#D84315"))
-                contentDescription = "Meta Quest 물리적 공간 기록 삭제 설정 열기"
-            })
-
-            addView(createStyledButton("창 숨기기") {
-                hideAgentUiToBackground()
-            }.apply {
-                setTextColor(Color.parseColor("#555555"))
-            })
+            managerStatusTextView =
+                createStatusTextView(Color.BLACK).also {
+                    statusSection.addView(it)
+                }
+            captureStatusTextView =
+                createStatusTextView(Color.BLACK).also {
+                    statusSection.addView(it)
+                }
+            addView(statusSection)
+            addView(buttonContainer)
         }
 
         val versionTextView = TextView(this).apply {
@@ -1276,18 +1333,28 @@ class MainActivity : AppCompatActivity() {
             }
 
             text = "v$versionName"
-            textSize = 12f
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(Color.parseColor("#888888"))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 gravity = Gravity.BOTTOM or Gravity.END
-                setMargins(0, 0, 30, 30)
+                setMargins(0, 0, dp(16), dp(16))
             }
         }
 
-        root.addView(mainLayout)
+        root.addView(
+            ScrollView(this).apply {
+                isFillViewport = true
+                isScrollbarFadingEnabled = false
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                addView(mainLayout)
+            }
+        )
         root.addView(versionTextView)
         root.addView(createTopRightCloseButton())
         return root
@@ -1296,7 +1363,7 @@ class MainActivity : AppCompatActivity() {
     private fun createTopRightCloseButton(): View {
         return TextView(this).apply {
             text = "×"
-            textSize = 18f
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
@@ -1307,14 +1374,14 @@ class MainActivity : AppCompatActivity() {
             elevation = 16f
             setOnClickListener { hideAgentUiToBackground() }
             layoutParams = FrameLayout.LayoutParams(
-                CLOSE_BUTTON_SIZE_PX,
-                CLOSE_BUTTON_SIZE_PX
+                dp(48),
+                dp(48)
             ).apply {
                 gravity = Gravity.TOP or Gravity.END
                 setMargins(
                     0,
-                    CLOSE_BUTTON_MARGIN_PX,
-                    CLOSE_BUTTON_MARGIN_PX,
+                    dp(14),
+                    dp(14),
                     0
                 )
             }
@@ -1328,19 +1395,71 @@ class MainActivity : AppCompatActivity() {
         return Button(this).apply {
             text = textValue
             setOnClickListener { action() }
-
-            val halfWidth =
-                (resources.displayMetrics.widthPixels / 2)
-                    .coerceAtLeast(320)
-
-            layoutParams = LinearLayout.LayoutParams(
-                halfWidth,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                setMargins(0, 8, 0, 8)
-            }
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            minimumHeight = dp(48)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
         }
+    }
+
+    private fun createStatusTextView(
+        textColor: Int
+    ): TextView {
+        return TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            gravity = Gravity.CENTER
+            setTextColor(textColor)
+            setPadding(0, dp(2), 0, dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+    }
+
+    private fun updateButtonLayout(
+        container: LinearLayout,
+        buttons: List<Button>
+    ) {
+        val layout = AgentButtonLayoutPolicy.resolve(
+            availableWidthPx = container.width,
+            density = resources.displayMetrics.density,
+            fontScale = resources.configuration.fontScale
+        )
+        if (container.width <= 0) return
+
+        buttons.forEach {
+            (it.parent as? ViewGroup)?.removeView(it)
+        }
+        container.removeAllViews()
+
+        buttons
+            .chunked(layout.columns)
+            .forEach { rowButtons ->
+                container.addView(
+                    LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            bottomMargin = dp(8)
+                        }
+
+                        rowButtons.forEachIndexed { index, button ->
+                            button.layoutParams = LinearLayout.LayoutParams(
+                                0,
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                                1f
+                            ).apply {
+                                if (index < rowButtons.lastIndex) {
+                                    marginEnd = dp(8)
+                                }
+                            }
+                            addView(button)
+                        }
+                    }
+                )
+            }
     }
 
     private fun updateStatusUI() {
@@ -1350,71 +1469,64 @@ class MainActivity : AppCompatActivity() {
             AgentNameStore.getDeviceName(this).ifBlank {
                 "기기"
             }
-        val captureStatus = when {
-            isWaitingForPermission ||
-                    snapshot.state == CaptureStateStore.STATE_WAITING_PERMISSION -> {
-                "화면 공유 승인이 필요합니다."
-            }
+        val captureStatus = AgentUiStatusPolicy.capture(
+            explicitlyStopped =
+                AutoCapturePauseStore.isExplicitlyStopped(this),
+            permissionWaiting = isWaitingForPermission,
+            permissionRequestPreparing =
+                isPermissionLaunchScheduled,
+            state = snapshot.state,
+            serviceAlive = CaptureService.isServiceAlive,
+            rtspClientCount = snapshot.rtspClientCount,
+            frameAgeMs = snapshot.frameAgeMs
+        )
+        val managementStatus = AgentUiStatusPolicy.management(
+            managerConnected = management.managerConnected,
+            wifiDisconnectConfirmed =
+                management.wifiDisconnectConfirmed,
+            httpState = management.httpState
+        )
 
-            isPermissionLaunchScheduled -> "화면 공유 요청을 준비하고 있습니다."
-            snapshot.state == CaptureStateStore.STATE_STARTING -> "영상 서비스를 준비하고 있습니다."
-
-            CaptureService.isServiceAlive &&
-                    snapshot.state == CaptureStateStore.STATE_RUNNING -> {
-                if (snapshot.frameAgeMs > 3_000L) {
-                    "영상 송출이 지연되고 있습니다."
-                } else {
-                    "화면을 공유하고 있습니다."
-                }
-            }
-
-            snapshot.state == CaptureStateStore.STATE_STOPPED -> "화면 공유가 중지되었습니다."
-            snapshot.state == CaptureStateStore.STATE_IDLE -> "화면 공유가 대기 중입니다."
-            snapshot.state == CaptureStateStore.STATE_ERROR -> {
-                "화면 공유에 문제가 있습니다."
-            }
-            snapshot.state == CaptureStateStore.STATE_FROZEN -> "화면 공유를 복구하고 있습니다."
-            else -> "화면 공유가 대기 중입니다."
-        }
-
-        val connectionStatus = when {
-            AgentStatus.currentIpv4(this) == null ->
-                "수업용 Wi-Fi에 연결해 주세요."
-            management.managerConnected ->
-                "선생님 PC에 연결되었습니다."
-            management.httpState == AgentManagementState.HTTP_READY ->
-                "선생님 PC의 연결을 기다리고 있습니다."
-            management.httpState == AgentManagementState.HTTP_STARTING ||
-                    management.httpState == AgentManagementState.HTTP_RETRYING ->
-                "연결을 다시 시도하고 있습니다."
-            else ->
-                "연결에 문제가 있습니다."
-        }
-
-        statusTextView.text =
-            "$deviceName\n$connectionStatus\n$captureStatus"
+        deviceNameTextView.text = "기기: $deviceName"
+        deviceNameTextView.setTextColor(Color.BLACK)
+        applyStatusPresentation(
+            managerStatusTextView,
+            managementStatus
+        )
+        applyStatusPresentation(
+            captureStatusTextView,
+            captureStatus
+        )
         retryConnectionButton.isEnabled =
             management.httpState != AgentManagementState.HTTP_STARTING &&
                 management.httpState != AgentManagementState.HTTP_RETRYING
+    }
 
-        statusTextView.setTextColor(
-            when {
-                management.managerConnected -> {
+    private fun applyStatusPresentation(
+        textView: TextView,
+        presentation: AgentStatusPresentation
+    ) {
+        textView.text = presentation.text
+        textView.setTextColor(
+            when (presentation.tone) {
+                AgentStatusTone.NEUTRAL ->
+                    Color.parseColor("#424242")
+                AgentStatusTone.POSITIVE ->
                     Color.parseColor("#2E7D32")
-                }
-
-                management.httpState == AgentManagementState.HTTP_RETRYING ||
-                        management.httpState == AgentManagementState.HTTP_STARTING ||
-                        isWaitingForPermission ||
-                        isPermissionLaunchScheduled ||
-                        snapshot.state == CaptureStateStore.STATE_WAITING_PERMISSION ||
-                        snapshot.state == CaptureStateStore.STATE_STARTING -> {
+                AgentStatusTone.WARNING ->
                     Color.parseColor("#F57C00")
-                }
-
-                else -> Color.RED
+                AgentStatusTone.NEGATIVE ->
+                    Color.RED
             }
         )
+    }
+
+    private fun dp(value: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            resources.displayMetrics
+        ).toInt()
     }
 
     private fun retryManagementConnection() {

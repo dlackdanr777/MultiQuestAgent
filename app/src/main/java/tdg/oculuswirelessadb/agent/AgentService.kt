@@ -1916,14 +1916,18 @@ class AgentService : Service() {
                 if (networkSessionTracker.hasCurrentNetwork()) {
                     if (!promoteUsableFallbackNetwork(network)) {
                         AgentManagementState
-                            .markNetworkUnavailable()
+                            .markNetworkUnavailable(
+                                disconnectConfirmed = true
+                            )
                         mainHandler.post {
                             cancelPendingNsdReregister()
                             nsdAdvertiser.unregister()
                         }
                     }
                 } else {
-                    AgentManagementState.markNetworkUnavailable()
+                    AgentManagementState.markNetworkUnavailable(
+                        disconnectConfirmed = true
+                    )
                     Log.w(TAG, "Active Wi-Fi network lost")
                     mainHandler.post {
                         cancelPendingNsdReregister()
@@ -1936,7 +1940,9 @@ class AgentService : Service() {
 
             override fun onUnavailable() {
                 networkSessionTracker.onUnavailable()
-                AgentManagementState.markNetworkUnavailable()
+                AgentManagementState.markNetworkUnavailable(
+                    disconnectConfirmed = true
+                )
                 mainHandler.post {
                     cancelPendingNsdReregister()
                     if (::nsdAdvertiser.isInitialized) {

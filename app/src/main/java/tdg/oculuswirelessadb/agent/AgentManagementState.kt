@@ -19,6 +19,7 @@ internal object AgentManagementState {
         val retryCount: Int,
         val lastError: String,
         val networkAvailable: Boolean,
+        val wifiDisconnectConfirmed: Boolean,
         val currentIpv4: String,
         val networkRevision: Long,
         val managerConnected: Boolean,
@@ -39,6 +40,8 @@ internal object AgentManagementState {
 
     @Volatile
     private var networkAvailable = false
+    @Volatile
+    private var wifiDisconnectConfirmed = false
     @Volatile
     private var currentIpv4 = ""
     @Volatile
@@ -97,6 +100,7 @@ internal object AgentManagementState {
                 currentIpv4 != normalized
         val activeIpv4Changed = currentIpv4 != normalized
         networkAvailable = true
+        wifiDisconnectConfirmed = false
         currentIpv4 = normalized
         if (activeIpv4Changed || changed) {
             networkRevision++
@@ -113,6 +117,7 @@ internal object AgentManagementState {
             return true
         }
         networkAvailable = true
+        wifiDisconnectConfirmed = false
         currentIpv4 = normalized
         networkRevision++
         lastManagerRequestAtElapsedMs = 0L
@@ -120,11 +125,14 @@ internal object AgentManagementState {
     }
 
     @Synchronized
-    fun markNetworkUnavailable() {
+    fun markNetworkUnavailable(
+        disconnectConfirmed: Boolean = false
+    ) {
         if (networkAvailable || currentIpv4.isNotBlank()) {
             networkRevision++
         }
         networkAvailable = false
+        wifiDisconnectConfirmed = disconnectConfirmed
         currentIpv4 = ""
         lastManagerRequestAtElapsedMs = 0L
     }
@@ -173,6 +181,7 @@ internal object AgentManagementState {
             retryCount = retryCount,
             lastError = lastError,
             networkAvailable = networkAvailable,
+            wifiDisconnectConfirmed = wifiDisconnectConfirmed,
             currentIpv4 = currentIpv4,
             networkRevision = networkRevision,
             managerConnected = isManagerConnectedAt(elapsedRealtimeMs),
@@ -186,6 +195,7 @@ internal object AgentManagementState {
         retryCount = 0
         lastError = ""
         networkAvailable = false
+        wifiDisconnectConfirmed = false
         currentIpv4 = ""
         networkRevision = 0L
         lastManagerRequestAtElapsedMs = 0L

@@ -17,13 +17,48 @@ class AgentManagementStateTest {
         AgentManagementState.markHttpReady(18080)
         AgentManagementState.markManagerRequest(10_000L)
 
-        assertTrue(AgentManagementState.isManagerConnectedAt(20_000L))
+        assertTrue(
+            AgentManagementState.isManagerConnectedAt(
+                10_000L +
+                    AgentManagementState.MANAGER_CONNECTION_TIMEOUT_MS -
+                    1L
+            )
+        )
+        assertTrue(
+            AgentManagementState.isManagerConnectedAt(
+                10_000L +
+                    AgentManagementState.MANAGER_CONNECTION_TIMEOUT_MS
+            )
+        )
         assertFalse(
             AgentManagementState.isManagerConnectedAt(
                 10_000L +
                     AgentManagementState.MANAGER_CONNECTION_TIMEOUT_MS +
                     1L
             )
+        )
+    }
+
+    @Test
+    fun `confirmed disconnect is distinguished from uncertain network state`() {
+        AgentManagementState.markNetworkUnavailable()
+        assertFalse(
+            AgentManagementState.snapshot(1_000L)
+                .wifiDisconnectConfirmed
+        )
+
+        AgentManagementState.markNetworkUnavailable(
+            disconnectConfirmed = true
+        )
+        assertTrue(
+            AgentManagementState.snapshot(1_001L)
+                .wifiDisconnectConfirmed
+        )
+
+        AgentManagementState.markNetworkAvailable("10.0.2.15")
+        assertFalse(
+            AgentManagementState.snapshot(1_002L)
+                .wifiDisconnectConfirmed
         )
     }
 
