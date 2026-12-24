@@ -1913,28 +1913,37 @@ class AgentService : Service() {
                     return
                 }
 
-                if (networkSessionTracker.hasCurrentNetwork()) {
-                    if (!promoteUsableFallbackNetwork(network)) {
-                        AgentManagementState
-                            .markNetworkUnavailable(
-                                disconnectConfirmed = true
-                            )
-                        mainHandler.post {
-                            cancelPendingNsdReregister()
-                            nsdAdvertiser.unregister()
-                        }
-                    }
-                } else {
-                    AgentManagementState.markNetworkUnavailable(
-                        disconnectConfirmed = true
+                val disposition =
+                    AgentNetworkLossPolicy.afterActiveNetworkLost(
+                        hasRemainingNetwork =
+                            networkSessionTracker.hasCurrentNetwork(),
+                        usableFallbackPromoted =
+                            promoteUsableFallbackNetwork(network)
                     )
+                if (
+                    disposition ==
+                    AgentNetworkLossDisposition.USABLE_FALLBACK
+                ) {
+                    return
+                }
+
+                AgentManagementState.markNetworkUnavailable(
+                    disconnectConfirmed =
+                        disposition ==
+                            AgentNetworkLossDisposition
+                                .CONFIRMED_DISCONNECT
+                )
+                unregisterNsdIfStillUnavailable()
+                if (
+                    disposition ==
+                    AgentNetworkLossDisposition.CONFIRMED_DISCONNECT
+                ) {
                     Log.w(TAG, "Active Wi-Fi network lost")
-                    mainHandler.post {
-                        cancelPendingNsdReregister()
-                        if (::nsdAdvertiser.isInitialized) {
-                            nsdAdvertiser.unregister()
-                        }
-                    }
+                } else {
+                    Log.i(
+                        TAG,
+                        "Active Wi-Fi network lost; fallback is awaiting IPv4"
+                    )
                 }
             }
 
@@ -1943,12 +1952,7 @@ class AgentService : Service() {
                 AgentManagementState.markNetworkUnavailable(
                     disconnectConfirmed = true
                 )
-                mainHandler.post {
-                    cancelPendingNsdReregister()
-                    if (::nsdAdvertiser.isInitialized) {
-                        nsdAdvertiser.unregister()
-                    }
-                }
+                unregisterNsdIfStillUnavailable()
                 Log.w(TAG, "Wi-Fi network unavailable")
             }
 
@@ -1968,12 +1972,7 @@ class AgentService : Service() {
                     ) {
                         AgentManagementState
                             .markNetworkUnavailable()
-                        mainHandler.post {
-                            cancelPendingNsdReregister()
-                            if (::nsdAdvertiser.isInitialized) {
-                                nsdAdvertiser.unregister()
-                            }
-                        }
+                        unregisterNsdIfStillUnavailable()
                     }
                     return
                 }
@@ -2064,6 +2063,19 @@ class AgentService : Service() {
             scheduleNsdReregister()
         }
         return true
+    }
+
+    private fun unregisterNsdIfStillUnavailable() {
+        mainHandler.post {
+            if (AgentManagementState.snapshot().networkAvailable) {
+                return@post
+            }
+
+            cancelPendingNsdReregister()
+            if (::nsdAdvertiser.isInitialized) {
+                nsdAdvertiser.unregister()
+            }
+        }
     }
 
     /**

@@ -1209,7 +1209,7 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(Color.parseColor("#1976D2"))
             }
         val spaceSettingsButton =
-            createStyledButton("방 데이터 설정") {
+            createStyledButton("방 데이터 삭제 설정") {
                 openPhysicalSpaceHistorySettingsFromButton()
             }.apply {
                 setTextColor(Color.parseColor("#D84315"))
@@ -1236,8 +1236,9 @@ class MainActivity : AppCompatActivity() {
             hideButton
         )
 
+        var buttonColumns = 0
         buttonContainer.addOnLayoutChangeListener {
-                _,
+                view,
                 left,
                 _,
                 right,
@@ -1246,15 +1247,22 @@ class MainActivity : AppCompatActivity() {
                 _,
                 oldRight,
                 _ ->
-            if (
-                right - left != oldRight - oldLeft &&
-                right > left
-            ) {
-                updateButtonLayout(buttonContainer, actionButtons)
+            if (right - left != oldRight - oldLeft && right > left) {
+                val columns = AgentButtonLayoutPolicy.resolve(
+                    availableWidthPx = view.width,
+                    density = resources.displayMetrics.density,
+                    fontScale = resources.configuration.fontScale
+                ).columns
+                if (columns != buttonColumns) {
+                    buttonColumns = columns
+                    view.post {
+                        updateButtonLayout(
+                            buttonContainer,
+                            actionButtons
+                        )
+                    }
+                }
             }
-        }
-        buttonContainer.post {
-            updateButtonLayout(buttonContainer, actionButtons)
         }
 
         val mainLayout = LinearLayout(this).apply {
@@ -1327,12 +1335,19 @@ class MainActivity : AppCompatActivity() {
 
         val versionTextView = TextView(this).apply {
             val versionName = try {
-                packageManager.getPackageInfo(packageName, 0).versionName
+                packageManager
+                    .getPackageInfo(packageName, 0)
+                    .versionName
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
             } catch (_: Exception) {
-                "1.4.0"
+                null
             }
 
-            text = "v$versionName"
+            text =
+                versionName
+                    ?.let { "v$it" }
+                    ?: "버전 확인 불가"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(Color.parseColor("#888888"))
             layoutParams = FrameLayout.LayoutParams(

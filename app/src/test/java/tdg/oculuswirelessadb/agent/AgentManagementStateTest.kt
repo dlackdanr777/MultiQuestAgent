@@ -85,6 +85,34 @@ class AgentManagementStateTest {
     }
 
     @Test
+    fun `pending IPv4 loss stays neutral and recovers on the same Wi-Fi`() {
+        AgentManagementState.markNetworkAvailable("10.0.2.15")
+        AgentManagementState.markHttpReady(18080)
+        AgentManagementState.markManagerRequest(10_000L)
+        AgentManagementState.markNetworkUnavailable(
+            disconnectConfirmed = false
+        )
+
+        val pending = AgentManagementState.snapshot(10_001L)
+        assertFalse(pending.managerConnected)
+        assertFalse(pending.wifiDisconnectConfirmed)
+        assertTrue(
+            AgentUiStatusPolicy.management(
+                managerConnected = pending.managerConnected,
+                wifiDisconnectConfirmed =
+                    pending.wifiDisconnectConfirmed,
+                httpState = pending.httpState
+            ).tone == AgentStatusTone.NEUTRAL
+        )
+
+        AgentManagementState.markNetworkAvailable("10.0.2.15")
+        AgentManagementState.markManagerRequest(10_002L)
+        assertTrue(
+            AgentManagementState.isManagerConnectedAt(10_003L)
+        )
+    }
+
+    @Test
     fun `network session transition invalidates manager evidence`() {
         AgentManagementState.markNetworkAvailable("10.0.2.15")
         AgentManagementState.markHttpReady(18080)

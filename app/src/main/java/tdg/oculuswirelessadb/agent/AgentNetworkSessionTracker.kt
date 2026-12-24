@@ -1,5 +1,26 @@
 package tdg.oculuswirelessadb.agent
 
+internal enum class AgentNetworkLossDisposition {
+    USABLE_FALLBACK,
+    PENDING_FALLBACK,
+    CONFIRMED_DISCONNECT
+}
+
+internal object AgentNetworkLossPolicy {
+    fun afterActiveNetworkLost(
+        hasRemainingNetwork: Boolean,
+        usableFallbackPromoted: Boolean
+    ): AgentNetworkLossDisposition {
+        if (usableFallbackPromoted) {
+            return AgentNetworkLossDisposition.USABLE_FALLBACK
+        }
+        if (hasRemainingNetwork) {
+            return AgentNetworkLossDisposition.PENDING_FALLBACK
+        }
+        return AgentNetworkLossDisposition.CONFIRMED_DISCONNECT
+    }
+}
+
 internal class AgentNetworkSessionTracker<T : Any> {
     private val lock = Any()
     private val availableNetworks = LinkedHashSet<T>()
