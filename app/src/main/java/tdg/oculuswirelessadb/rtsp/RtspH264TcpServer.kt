@@ -447,8 +447,11 @@ class RtspH264TcpServer(private val port: Int) {
         private val input: InputStream = socket.getInputStream()
         private val output = socket.getOutputStream()
 
-        private var sequence = Random.nextInt(0, 65535)
+        private val initialSequence = Random.nextInt(0, 65535)
         private val ssrc = Random.nextInt()
+        private val packetWriter = InterleavedH264Writer(
+            output, RTP_CHANNEL, RTP_PAYLOAD_TYPE, MAX_SINGLE_NAL_SIZE, initialSequence, ssrc
+        )
 
         fun run() {
             while (!closed && !socket.isClosed) {
@@ -691,7 +694,7 @@ class RtspH264TcpServer(private val port: Int) {
             var cachedKeyframeReplayed = false
             synchronized(transmissionLock) {
                 timestamp = currentRtpTimestamp90k()
-                startSeq = sequence
+                startSeq = packetWriter.nextSequence()
 
                 respond(
                     cseq = cseq,
@@ -826,86 +829,12 @@ class RtspH264TcpServer(private val port: Int) {
             }
         }
 
-        private fun sendNal(nal: ByteArray, timestamp: Long, marker: Boolean) {
-            if (nal.isEmpty()) return
-
-            if (nal.size <= MAX_SINGLE_NAL_SIZE) {
-                sendRtpPacket(nal, timestamp, marker)
-            } else {
-                sendFuA(nal, timestamp, marker)
-            }
-        }
-
-        private fun sendRtpPacket(payload: ByteArray, timestamp: Long, marker: Boolean) {
-            val rtp = ByteArray(12 + payload.size)
-
-            val ts = timestamp and 0xFFFF_FFFFL
-
-            rtp[0] = 0x80.toByte()
-            rtp[1] = (RTP_PAYLOAD_TYPE or if (marker) 0x80 else 0x00).toByte()
-
-            rtp[2] = (sequence shr 8).toByte()
-            rtp[3] = (sequence and 0xFF).toByte()
-
-            rtp[4] = (ts shr 24).toByte()
-            rtp[5] = (ts shr 16).toByte()
-            rtp[6] = (ts shr 8).toByte()
-            rtp[7] = (ts and 0xFF).toByte()
-
-            rtp[8] = (ssrc shr 24).toByte()
-            rtp[9] = (ssrc shr 16).toByte()
-            rtp[10] = (ssrc shr 8).toByte()
-            rtp[11] = (ssrc and 0xFF).toByte()
-
-            System.arraycopy(payload, 0, rtp, 12, payload.size)
-
-            sendInterleaved(RTP_CHANNEL, rtp)
-
-            sequence = (sequence + 1) and 0xFFFF
-        }
-
-        private fun sendFuA(nal: ByteArray, timestamp: Long, marker: Boolean) {
-            if (nal.isEmpty()) return
-
-            val nalHeader = nal[0].toInt() and 0xFF
-            val nri = nalHeader and 0x60
-            val type = nalHeader and 0x1F
-
-            var pos = 1
-
-            while (pos < nal.size) {
-                val len = minOf(nal.size - pos, MAX_SINGLE_NAL_SIZE - 2)
-                val isStart = pos == 1
-                val isLast = pos + len == nal.size
-
-                val fu = ByteArray(len + 2)
-
-                fu[0] = (nri or 28).toByte()
-                fu[1] = (
-                        (if (isStart) 0x80 else 0x00) or
-                                (if (isLast) 0x40 else 0x00) or
-                                type
-                        ).toByte()
-
-                System.arraycopy(nal, pos, fu, 2, len)
-
-                sendRtpPacket(fu, timestamp, marker && isLast)
-
-                pos += len
-            }
-        }
-
         @Synchronized
-        private fun sendInterleaved(channel: Int, data: ByteArray) {
-            if (closed) return
-
+        private fun sendNal(nal: ByteArray, timestamp: Long, marker: Boolean) {
+            // Serialize live access units and direct PLAY parameter sets with close.
+            if (closed || nal.isEmpty()) return
             try {
-                output.write(0x24)
-                output.write(channel)
-                output.write(data.size shr 8)
-                output.write(data.size and 0xFF)
-                output.write(data)
-                output.flush()
+                packetWriter.writeNal(nal, timestamp, marker)
             } catch (e: Exception) {
                 Log.w(TAG, "sendInterleaved failed. session=$sessionId error=${e.message}")
                 close()

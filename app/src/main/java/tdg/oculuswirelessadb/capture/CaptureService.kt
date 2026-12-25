@@ -1179,10 +1179,12 @@ class CaptureService : Service() {
                 val index = try {
                     currentEncoder.dequeueOutputBuffer(
                         bufferInfo,
-                        if (hasActiveRtspClient()) {
-                            10_000L
-                        } else {
-                            100_000L
+                        // Upper bound only. The codec returns as soon as an output is ready.
+                        // Keep startup diagnostics and disconnected behavior unchanged.
+                        when {
+                            !hasActiveRtspClient() -> 100_000L
+                            firstOutput -> 10_000L
+                            else -> 40_000L
                         }
                     )
                 } catch (e: IllegalStateException) {
