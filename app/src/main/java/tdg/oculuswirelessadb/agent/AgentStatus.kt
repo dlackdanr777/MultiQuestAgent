@@ -30,6 +30,7 @@ object AgentStatus {
         val charging: Boolean,
         val chargingStatus: String,
         val temperatureTenthsC: Int,
+        val externalPower: Boolean? = null,
         val valid: Boolean,
         val sampledAtElapsedMs: Long
     )
@@ -211,6 +212,7 @@ object AgentStatus {
             .put("rtspUrl", rtspUrl)
 
             .put("battery", battery.level)
+            .put("externalPower", battery.externalPower ?: JSONObject.NULL)
             .put("isCharging", battery.charging)
             .put("chargingStatus", battery.chargingStatus)
             .put("temperature", battery.temperatureTenthsC)
@@ -385,6 +387,10 @@ object AgentStatus {
             .apply {
                 val lesson = LessonBatterySession.current()
                 val last = optJSONObject("lastApp")
+                if (last != null && last.optBoolean("appOpen")) {
+                    val pkg = last.optString("packageName")
+                    PerfPackage.info(appContext, pkg)?.let { put("perfPackage", it) }
+                }
                 if (lesson != null && last != null && last.optBoolean("appOpen") &&
                     lesson.name == last.optString("packageName")) {
                     put("lessonActiveSinceMs", lesson.start)
@@ -458,6 +464,7 @@ object AgentStatus {
                             plugged == BatteryManager.BATTERY_PLUGGED_WIRELESS
 
                 BatterySnapshot(
+                    externalPower = if (intent.hasExtra(BatteryManager.EXTRA_PLUGGED) && plugged >= 0) plugged != 0 else null,
                     level = percentage,
                     charging = charging,
                     chargingStatus = chargingStatus,
