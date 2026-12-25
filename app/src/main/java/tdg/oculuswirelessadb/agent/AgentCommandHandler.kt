@@ -3125,7 +3125,7 @@ object AgentCommandHandler {
         val enabled = json.optBoolean("enabled", true)
 
         if (enabled) {
-            KeepAliveController.acquire(context)
+            KeepAliveController.pinForIntent(context)
         } else {
             KeepAwakeActivity.finishCurrent()
             KeepAliveController.release()
@@ -3143,7 +3143,7 @@ object AgentCommandHandler {
     private fun handleShowKeepAwake(
         context: Context
     ): AgentCommandResult {
-        KeepAliveController.acquire(context)
+        KeepAliveController.pinForIntent(context)
 
         val operationId = AgentOperationStore.begin(
             AgentOperationStore.TYPE_WAKE,

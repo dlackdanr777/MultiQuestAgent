@@ -1,6 +1,7 @@
 package tdg.oculuswirelessadb.rtsp
 
 import android.media.MediaFormat
+import tdg.oculuswirelessadb.BuildConfig
 import android.util.Base64
 import android.util.Log
 import java.io.ByteArrayOutputStream
@@ -33,6 +34,8 @@ class RtspH264TcpServer(private val port: Int) {
     private val keyframeCache = RtspH264KeyframeCache()
     private val transmissionLock = Any()
 
+    var onVideoWritten: (() -> Unit)? = null
+    var onLastTeardown: (() -> Unit)? = null
     var onClientConnected: ((Long) -> Unit)? = null
     var onClientDisconnected: ((Long) -> Unit)? = null
     var onStaticKeyframeReplayed: (() -> Unit)? = null
@@ -247,6 +250,12 @@ class RtspH264TcpServer(private val port: Int) {
         }
     }
 
+    private val borrowSingleNal = BuildConfig.MQ_POWER != "reference"
+    var borrowedUnits = 0L
+        private set
+    var avoidedPayloadBytes = 0L
+        private set
+
     @Suppress("UNUSED_PARAMETER")
     fun pushAccessUnit(
         accessUnit: ByteArray,
@@ -260,6 +269,19 @@ class RtspH264TcpServer(private val port: Int) {
         if (inSps != null) sps = stripStartCodeIfNeeded(inSps)
         if (inPps != null) pps = stripStartCodeIfNeeded(inPps)
 
+        val offset = if (borrowSingleNal) SingleAvcNal.payloadOffset(accessUnit, isKeyFrame) else -1
+        if (offset > 0) {
+            lastAccessUnitAtNs = System.nanoTime()
+            synchronized(transmissionLock) {
+                val timestamp = currentRtpTimestamp90k()
+                clients.forEach { client ->
+                    if (client.isPlaying) client.sendBorrowed(accessUnit, offset, timestamp)
+                }
+                borrowedUnits++
+                avoidedPayloadBytes += (accessUnit.size - offset).toLong()
+            }
+            return
+        }
         val nals = splitAccessUnit(accessUnit)
         if (nals.isEmpty()) {
             Log.w(TAG, "No NAL units found. accessUnitSize=${accessUnit.size}")
@@ -372,7 +394,7 @@ class RtspH264TcpServer(private val port: Int) {
                         ((data[pos + 2].toInt() and 0xFF) shl 8) or
                         (data[pos + 3].toInt() and 0xFF)
 
-            if (len <= 0 || pos + 4 + len > data.size) {
+            if (len <= 0 || len > data.size - pos - 4) {
                 return emptyList()
             }
 
@@ -516,8 +538,10 @@ class RtspH264TcpServer(private val port: Int) {
                     }
 
                     "TEARDOWN" -> {
+                        val leaving = isPlaying
                         isPlaying = false
                         updateClientCount()
+                        if (leaving && clients.none { it.isPlaying }) onLastTeardown?.invoke()
 
                         respond(
                             cseq = cseq,
@@ -830,11 +854,21 @@ class RtspH264TcpServer(private val port: Int) {
         }
 
         @Synchronized
-        private fun sendNal(nal: ByteArray, timestamp: Long, marker: Boolean) {
+        fun sendBorrowed(data: ByteArray, offset: Int, timestamp: Long) {
+            if (closed || !isPlaying) return
+            sendNal(data, timestamp, marker = true, offset = offset)
+        }
+
+        @Synchronized
+        private fun sendNal(nal: ByteArray, timestamp: Long, marker: Boolean, offset: Int = 0) {
             // Serialize live access units and direct PLAY parameter sets with close.
             if (closed || nal.isEmpty()) return
             try {
-                packetWriter.writeNal(nal, timestamp, marker)
+                packetWriter.writeSuffix(nal, offset, timestamp, marker)
+                // Do not count RTSP replies, SPS or PPS as picture data.
+                if (marker && isPlaying && ((nal[offset].toInt() and 31) in 1..5)) {
+                    onVideoWritten?.invoke()
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "sendInterleaved failed. session=$sessionId error=${e.message}")
                 close()

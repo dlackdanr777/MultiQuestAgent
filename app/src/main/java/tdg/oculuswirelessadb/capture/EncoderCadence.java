@@ -3,6 +3,14 @@ package tdg.oculuswirelessadb.capture;
 /** One stream generation. Clock values are elapsedRealtime milliseconds. */
 final class EncoderCadence {
     final int generation;
+    volatile String codecName = "unknown";
+    volatile String codecKind = "unknown";
+    volatile String selection = "default";
+    volatile int width, height, bitrate;
+    volatile String classroom = "original";
+    volatile long sentAt;
+    volatile long borrowedUnits;
+    volatile long avoidedPayloadBytes;
     private long first = -1, last = -1, key = -1, frames, keys, skipped, requested;
     private long sampleStart = -1, sampleFrames, sampleEnd = -1;
     private double fps = -1;

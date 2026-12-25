@@ -8,6 +8,16 @@ if (!(mqCadence in ['observe', 'idr', 'full'])) {
     throw new GradleException("mq06tProfile must be observe, idr or full")
 }
 
+def mqPower = providers.gradleProperty("mq06vwProfile").getOrElse("balanced")
+if (!(mqPower in ['reference', 'stream', 'balanced', 'eco', 'hardware'])) {
+    throw new GradleException("mq06vwProfile must be reference, stream, balanced, eco or hardware")
+}
+
+def mqClassroom = providers.gradleProperty("mq06xyProfile").getOrElse("auto")
+if (!(mqClassroom in ['off', 'stream', 'display', 'auto'])) {
+    throw new GradleException("mq06xyProfile must be off, stream, display or auto")
+}
+
 android {
     buildFeatures { buildConfig = true }
     namespace 'tdg.oculuswirelessadb'
@@ -24,6 +34,8 @@ android {
     defaultConfig {
         applicationId "tdg.MultiquestAgent"
         buildConfigField 'String', 'MQ_CADENCE', '"' + mqCadence + '"'
+        buildConfigField 'String', 'MQ_POWER', '"' + mqPower + '"'
+        buildConfigField 'String', 'MQ_CLASSROOM', '"' + mqClassroom + '"'
         minSdk 29
         targetSdk 34
 

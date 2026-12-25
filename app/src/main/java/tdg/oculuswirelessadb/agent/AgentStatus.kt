@@ -325,6 +325,7 @@ object AgentStatus {
             .put("buildNumber", Build.DISPLAY ?: "")
             .put("agentVersion", AGENT_VERSION)
 
+            .put("classroomDisplay", tdg.oculuswirelessadb.capture.ClassroomDisplay.status())
             .put("streamState", capture.state)
             .put("streamGeneration", capture.streamGeneration)
             .put("encodedFrameCount", capture.encodedFrameCount)
@@ -354,6 +355,10 @@ object AgentStatus {
             .put("autoCapturePause", AutoCapturePauseStore.toJson(appContext))
 
             .put("keepAliveEnabled", keepAlive.enabled)
+            .put("agentPowerProfile", tdg.oculuswirelessadb.BuildConfig.MQ_POWER)
+            .put("keepAliveIdleMode", keepAlive.idleMode)
+            .put("keepAliveIdleTransitions", keepAlive.idleTransitions)
+            .put("keepAliveIdleRestores", keepAlive.idleRestores)
             .put(
                 "keepAliveSampleValid",
                 keepAlive.valid

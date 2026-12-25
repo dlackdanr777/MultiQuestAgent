@@ -36,20 +36,25 @@ final class InterleavedH264Writer {
     }
 
     void writeNal(byte[] nal, long timestamp, boolean marker) throws IOException {
-        if (nal.length == 0) return;
+        writeSuffix(nal, 0, timestamp, marker);
+    }
+
+    void writeSuffix(byte[] nal, int start, long timestamp, boolean marker) throws IOException {
+        if (start < 0 || start > nal.length) throw new IndexOutOfBoundsException();
+        int size = nal.length - start;
+        if (size == 0) return;
         putInt(8, (int) timestamp);
-        if (nal.length <= limit) {
-            System.arraycopy(nal, 0, packet, PAYLOAD, nal.length);
-            emit(nal.length, marker);
+        if (size <= limit) {
+            System.arraycopy(nal, start, packet, PAYLOAD, size);
+            emit(size, marker);
             return;
         }
-        // FU-A: copy the source directly after its two-byte fragment header.
-        packet[PAYLOAD] = (byte) ((nal[0] & 0x60) | 28);
-        for (int offset = 1; offset < nal.length; ) {
+        packet[PAYLOAD] = (byte) ((nal[start] & 0x60) | 28);
+        for (int offset = start + 1; offset < nal.length; ) {
             int count = Math.min(limit - 2, nal.length - offset);
             boolean last = offset + count == nal.length;
-            packet[PAYLOAD + 1] = (byte) ((nal[0] & 31)
-                    | (offset == 1 ? 128 : 0) | (last ? 64 : 0));
+            packet[PAYLOAD + 1] = (byte) ((nal[start] & 31)
+                    | (offset == start + 1 ? 128 : 0) | (last ? 64 : 0));
             System.arraycopy(nal, offset, packet, PAYLOAD + 2, count);
             emit(count + 2, marker && last);
             offset += count;

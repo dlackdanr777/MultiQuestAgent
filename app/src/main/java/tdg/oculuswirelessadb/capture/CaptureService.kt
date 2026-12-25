@@ -53,6 +53,11 @@ class CaptureService : Service() {
         @Volatile
         private var cadence: EncoderCadence? = null
 
+        internal fun lastSent(generation: Int): Long {
+            val sample = cadence ?: return 0L
+            return if (sample.generation == generation) sample.sentAt else 0L
+        }
+
         internal fun cadenceStatus(generation: Int): JSONObject? {
             val current = cadence ?: return null
             if (current.generation != generation || !isServiceAlive || isCleanupInProgress) return null
@@ -63,6 +68,16 @@ class CaptureService : Service() {
                 .put("profile", BuildConfig.MQ_CADENCE)
                 .put("targetFps", sample.target)
                 .put("cap", sample.cap)
+                .put("powerProfile", BuildConfig.MQ_POWER)
+                .put("classroom", current.classroom)
+                .put("width", current.width)
+                .put("height", current.height)
+                .put("bitrate", current.bitrate)
+                .put("codecName", current.codecName)
+                .put("codecKind", current.codecKind)
+                .put("codecSelection", current.selection)
+                .put("borrowedUnits", current.borrowedUnits)
+                .put("avoidedPayloadBytes", current.avoidedPayloadBytes)
                 .put("outputFps", if (sample.fps >= 0) sample.fps else JSONObject.NULL)
                 .put("outputBuffers", sample.frames)
                 .put("outputSpanMs", sample.spanMs)
@@ -439,6 +454,7 @@ class CaptureService : Service() {
                 return START_NOT_STICKY
             }
 
+            tdg.oculuswirelessadb.agent.KeepAliveController.restoreAfterIdle(applicationContext)
             val startGeneration = bumpLifecycleGeneration()
 
             isServiceAlive = true
@@ -685,6 +701,22 @@ class CaptureService : Service() {
             resetRtspClientTracking()
 
             val server = RtspH264TcpServer(RTSP_PORT).apply {
+                val streamMeter = sessionIdentity.meter
+                onVideoWritten = {
+                    val firstPicture = streamMeter.sentAt == 0L
+                    streamMeter.sentAt = SystemClock.elapsedRealtime()
+                    if (firstPicture) mainHandler.post {
+                        if (isCurrentSession(sessionIdentity)) ClassroomDisplay.tick(applicationContext)
+                    }
+                }
+                onLastTeardown = {
+                    mainHandler.post {
+                        if (isCurrentSession(sessionIdentity) && CaptureStateStore.rtspClientCount == 0) {
+                            streamMeter.sentAt = 0L
+                            ClassroomDisplay.end("teardown")
+                        }
+                    }
+                }
                 onClientConnected = { clientId ->
                     mainHandler.post {
                         if (!isCurrentSession(sessionIdentity)) return@post
@@ -719,7 +751,9 @@ class CaptureService : Service() {
             rtspServer = server
             sessionIdentity.trace("rtsp_started")
 
-            val config = selectEncoderConfig()
+            val saved = CaptureStateStore.snapshot()
+            val original = selectEncoderConfig(saved)
+            var config = original
             var codec = MediaCodec.createEncoderByType(
                 MediaFormat.MIMETYPE_VIDEO_AVC
             )
@@ -787,25 +821,91 @@ class CaptureService : Service() {
                 return created
             }
 
+            // Only the ordinary S/T/VW preset is eligible. Never mutate persisted settings.
+            val meter = sessionIdentity.meter
+            if (ClassroomPolicy.canReduce(BuildConfig.MQ_CLASSROOM, BuildConfig.MQ_POWER,
+                    BuildConfig.MQ_CADENCE, saved.width, saved.height, saved.fps, saved.bitrate)) {
+                config = EncoderConfig(ClassroomPolicy.WIDTH, ClassroomPolicy.HEIGHT,
+                    ClassroomPolicy.FPS, ClassroomPolicy.BITRATE)
+                val supported = try {
+                    val caps = codec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    caps.videoCapabilities?.areSizeAndRateSupported(
+                        config.width, config.height, config.fps.toDouble()) == true &&
+                        caps.isFormatSupported(encoderFormat(false))
+                } catch (e: RuntimeException) {
+                    Log.w(TAG, "Classroom format probe failed", e)
+                    false
+                }
+                if (!supported) config = original
+                meter.classroom = if (supported) "lesson" else "unsupported"
+            }
             val limit = BuildConfig.MQ_CADENCE == "full"
             var cap = if (limit) "requested" else "off"
-            val surface = try {
+            fun discardCandidate() {
+                codec.release()
+                encoder = null
+                inputSurface?.release()
+                inputSurface = null
+                check(isCurrentSession(sessionIdentity)) { "STALE_ENCODER_SETUP" }
+            }
+
+            // One optional named candidate, then the original T setup and cap fallback.
+            val candidate = if (BuildConfig.MQ_POWER == "hardware")
+                EncoderPreference.candidate(codec, encoderFormat(false)) else null
+            var preferred: android.view.Surface? = null
+            if (candidate != null && isCurrentSession(sessionIdentity)) {
+                discardCandidate()
+                try {
+                    codec = MediaCodec.createByCodecName(candidate)
+                    encoder = codec
+                    preferred = prepare(limit)
+                    sessionIdentity.meter.selection = "preferred"
+                } catch (failure: Exception) {
+                    if (failure !is java.io.IOException && failure !is RuntimeException) throw failure
+                    if (failure is kotlinx.coroutines.CancellationException) throw failure
+                    if (encoder != null) discardCandidate()
+                    if (!isCurrentSession(sessionIdentity)) throw failure
+                    sessionIdentity.trace("hw_retry cause=${failure.javaClass.simpleName}")
+                    sessionIdentity.meter.selection = "default_fallback"
+                    codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    encoder = codec
+                }
+            }
+            check(isCurrentSession(sessionIdentity)) { "STALE_ENCODER_SETUP" }
+            // At most one extra setup. Hardware profile and reduced format are mutually exclusive.
+            if (config != original) {
+                try {
+                    preferred = prepare(limit)
+                } catch (failure: Exception) {
+                    if (failure is kotlinx.coroutines.CancellationException ||
+                        (failure !is RuntimeException && failure !is java.io.IOException) ||
+                        !isCurrentSession(sessionIdentity)) throw failure
+                    sessionIdentity.trace("classroom_fallback cause=${failure.javaClass.simpleName}")
+                    discardCandidate()
+                    config = original
+                    meter.classroom = "setup_fallback"
+                    codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    encoder = codec
+                }
+            }
+            val surface = preferred ?: try {
                 prepare(limit)
             } catch (failure: RuntimeException) {
                 if (!limit || !isCurrentSession(sessionIdentity) ||
                     (failure !is IllegalArgumentException && failure !is MediaCodec.CodecException)
                 ) throw failure
                 sessionIdentity.trace("fps_cap_retry cause=${failure.javaClass.simpleName}")
-                codec.release()
-                encoder = null
-                inputSurface?.release()
-                inputSurface = null
-                if (!isCurrentSession(sessionIdentity)) throw failure
+                discardCandidate()
                 codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
                 encoder = codec
                 cap = "fallback"
                 prepare(false)
             }
+            sessionIdentity.meter.codecName = codec.name
+            sessionIdentity.meter.codecKind = EncoderPreference.kind(codec)
+            meter.width = config.width
+            meter.height = config.height
+            meter.bitrate = config.bitrate
             sessionIdentity.meter.configured(config.fps, cap)
             sessionIdentity.trace("codec_started")
             sessionIdentity.trace("cadence profile=${BuildConfig.MQ_CADENCE} cap=$cap target=${config.fps}")
@@ -901,11 +1001,11 @@ class CaptureService : Service() {
         }
     }
 
-    private fun selectEncoderConfig(): EncoderConfig {
-        val requestedWidth = safePositive(CaptureStateStore.width, MAX_MULTI_WIDTH)
-        val requestedHeight = safePositive(CaptureStateStore.height, MAX_MULTI_HEIGHT)
-        val requestedFps = safePositive(CaptureStateStore.fps, MAX_MULTI_FPS)
-        val requestedBitrate = safePositive(CaptureStateStore.bitrate, MAX_MULTI_BITRATE)
+    private fun selectEncoderConfig(saved: CaptureStateStore.Snapshot): EncoderConfig {
+        val requestedWidth = safePositive(saved.width, MAX_MULTI_WIDTH)
+        val requestedHeight = safePositive(saved.height, MAX_MULTI_HEIGHT)
+        val requestedFps = safePositive(saved.fps, MAX_MULTI_FPS)
+        val requestedBitrate = safePositive(saved.bitrate, MAX_MULTI_BITRATE)
 
         val width = alignEven(minOf(requestedWidth, MAX_MULTI_WIDTH))
         val height = alignEven(minOf(requestedHeight, MAX_MULTI_HEIGHT))
@@ -1339,6 +1439,8 @@ class CaptureService : Service() {
                                     inPps = null
                                 )
 
+                                sessionIdentity.meter.borrowedUnits = server.borrowedUnits
+                                sessionIdentity.meter.avoidedPayloadBytes = server.avoidedPayloadBytes
                                 val frameNumber = synchronized(sessionIdentityLock) {
                                     if (isCurrentSession(sessionIdentity))
                                         CaptureStateStore.updateFrameStatus(sessionIdentity.streamGeneration)
@@ -1649,6 +1751,7 @@ class CaptureService : Service() {
         val stopGeneration = bumpLifecycleGeneration()
         isStopping = true
         isCleanupInProgress = true
+        ClassroomDisplay.end("capture_stop")
         pendingStopRequest =
             PendingStopRequest(
                 generation = stopGeneration,
@@ -1940,6 +2043,7 @@ class CaptureService : Service() {
     }
 
     override fun onDestroy() {
+        ClassroomDisplay.end("capture_destroy")
         cancelPendingStart()
 
         isStopping = true

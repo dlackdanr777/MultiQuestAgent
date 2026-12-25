@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import tdg.oculuswirelessadb.BuildConfig
 
 internal data class KeepAliveLockSnapshot(
     val valid: Boolean,
@@ -14,7 +15,10 @@ internal data class KeepAliveLockSnapshot(
     val sampleAgeMs: Long,
     val enabled: Boolean,
     val cpuWakeLockHeld: Boolean,
-    val wifiLockHeld: Boolean
+    val wifiLockHeld: Boolean,
+    val idleMode: String,
+    val idleTransitions: Long,
+    val idleRestores: Long
 )
 
 object KeepAliveController {
@@ -39,6 +43,64 @@ object KeepAliveController {
     private var cpuWakeLockStateValid = true
     private var wifiLockStateValid = true
     private var lastLockSampleAtElapsedMs = -1L
+    private val stoppedPolicy = StoppedLockPolicy()
+    @Volatile
+    private var idleMode = StoppedLockPolicy.KEEP
+
+    internal fun needsIdleRestore(): Boolean = idleMode != StoppedLockPolicy.KEEP
+    private var idleTransitions = 0L
+    private var idleRestores = 0L
+
+    internal fun pinForIntent(context: Context) {
+        val generation = AutoCapturePauseStore.mutationGeneration()
+        synchronized(this) {
+            stoppedPolicy.pin(generation)
+            acquire(context)
+        }
+    }
+
+    @Synchronized
+    internal fun restoreAfterIdle(context: Context) {
+        stoppedPolicy.reset()
+        if (idleMode != StoppedLockPolicy.KEEP) acquire(context)
+    }
+
+    // Evaluated only from the Agent main thread. No receiver, timer or network poll added.
+    @Synchronized
+    internal fun reconcileStopped(
+        context: Context, generation: Long, manual: Boolean, stopped: Boolean, clients: Int,
+        alive: Boolean, cleanup: Boolean, interactive: Boolean, idle: Boolean, launchProtected: Boolean
+    ) {
+        val mode = stoppedPolicy.decide(
+            SystemClock.elapsedRealtime(), generation, BuildConfig.MQ_POWER,
+            manual,
+            stopped, clients, alive, cleanup, interactive, idle, launchProtected
+        )
+        if (mode == StoppedLockPolicy.KEEP) {
+            restoreAfterIdle(context)
+            return
+        }
+        if (idleMode == mode || !isWifiLockHeld || !isCpuWakeLockHeld ||
+            !wifiLockStateValid || !cpuWakeLockStateValid) return
+        try {
+            // Keep references for recovery even if a platform release throws.
+            idleMode = mode
+            wifiLock?.let { if (it.isHeld) it.release() }
+            if (mode == StoppedLockPolicy.BOTH) {
+                cpuWakeLock?.let { if (it.isHeld) it.release() }
+            }
+            val actual = sample()
+            if (!actual.valid || actual.wifiLockHeld ||
+                actual.cpuWakeLockHeld != (mode == StoppedLockPolicy.WIFI)) {
+                acquire(context)
+                return
+            }
+            idleTransitions++
+        } catch (failure: RuntimeException) {
+            Log.w(TAG, "Manual stop lock transition failed", failure)
+            acquire(context)
+        }
+    }
 
     /**
      * 화면을 강제로 켜는 기능이 아니라 CPU와 Wi-Fi 연결을 유지합니다.
@@ -46,6 +108,8 @@ object KeepAliveController {
     @Synchronized
     @SuppressLint("WakelockTimeout")
     fun acquire(context: Context) {
+        val hadBoth = isCpuWakeLockHeld && isWifiLockHeld
+        stoppedPolicy.reset()
         val appContext = context.applicationContext
 
         acquireCpuWakeLock(appContext)
@@ -56,7 +120,11 @@ object KeepAliveController {
                     isWifiLockHeld
         recordLockSample()
 
-        Log.i(
+        if (idleMode != StoppedLockPolicy.KEEP && isCpuWakeLockHeld && isWifiLockHeld) {
+            idleRestores++
+            idleMode = StoppedLockPolicy.KEEP
+        }
+        if (!hadBoth || !isCpuWakeLockHeld || !isWifiLockHeld || BuildConfig.MQ_POWER == "reference") Log.i(
             TAG,
             "KeepAlive acquired. " +
                     "cpu=$isCpuWakeLockHeld wifi=$isWifiLockHeld"
@@ -138,6 +206,8 @@ object KeepAliveController {
 
     @Synchronized
     fun release() {
+        stoppedPolicy.clear()
+        idleMode = StoppedLockPolicy.KEEP
         try {
             cpuWakeLock?.let { lock ->
                 if (lock.isHeld) {
@@ -224,7 +294,14 @@ object KeepAliveController {
                 },
             enabled = isEnabled,
             cpuWakeLockHeld = isCpuWakeLockHeld,
-            wifiLockHeld = isWifiLockHeld
+            wifiLockHeld = isWifiLockHeld,
+            idleMode = when (idleMode) {
+                StoppedLockPolicy.WIFI -> "wifi_released"
+                StoppedLockPolicy.BOTH -> "both_released"
+                else -> "normal"
+            },
+            idleTransitions = idleTransitions,
+            idleRestores = idleRestores
         )
     }
 

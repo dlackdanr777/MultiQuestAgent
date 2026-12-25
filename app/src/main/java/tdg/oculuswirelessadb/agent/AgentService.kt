@@ -36,6 +36,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import tdg.oculuswirelessadb.CapturePermissionActivity
 import tdg.oculuswirelessadb.MainActivity
+import tdg.oculuswirelessadb.BuildConfig
 import tdg.oculuswirelessadb.capture.CaptureService
 import tdg.oculuswirelessadb.capture.CaptureStateStore
 
@@ -279,6 +280,7 @@ class AgentService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
+                    tdg.oculuswirelessadb.capture.ClassroomDisplay.end("screen_off")
                     LessonBatterySession.clear()
                     AgentPowerEventStore.recordScreen(
                         "SCREEN_OFF",
@@ -393,6 +395,7 @@ class AgentService : Service() {
     override fun onCreate() {
         super.onCreate()
         serviceActive = true
+        tdg.oculuswirelessadb.capture.ClassroomDisplay.agentActive = true
 
         createNotificationChannels()
         startAsForeground("MultiQuest Agent 실행 중")
@@ -747,12 +750,44 @@ class AgentService : Service() {
         }
     }
 
+    private fun refreshStoppedLocks() {
+        if (!serviceActive) return
+        val revision = AutoCapturePauseStore.mutationGeneration()
+        val manual = AutoCapturePauseStore.isExplicitlyStopped(applicationContext)
+        if (!manual) {
+            KeepAliveController.restoreAfterIdle(applicationContext)
+            return
+        }
+        val snapshot = CaptureStateStore.snapshot()
+        val power = currentPowerState()
+        val guarded = AppLaunchGuard.isActive()
+        // Pause store precedes the lock controller. Never take these monitors in reverse.
+        if (!AutoCapturePauseStore.runIfMutationCurrent(revision) {
+                KeepAliveController.reconcileStopped(
+                    applicationContext, revision, manual,
+                    snapshot.state == CaptureStateStore.STATE_STOPPED, snapshot.rtspClientCount,
+                    CaptureService.isServiceAlive, CaptureService.isCleanupInProgress,
+                    power.first, power.second, guarded
+                )
+            }) {
+            KeepAliveController.restoreAfterIdle(applicationContext)
+        }
+    }
+
     private fun startWatchdog() {
         scope.launch {
             while (isActive) {
                 delay(WATCHDOG_INTERVAL_MS)
+                mainHandler.post {
+                    if (serviceActive) tdg.oculuswirelessadb.capture.ClassroomDisplay.tick(applicationContext)
+                }
+                val paused = AutoCapturePauseStore.isPaused(applicationContext)
+                if ((paused || KeepAliveController.needsIdleRestore()) &&
+                    (BuildConfig.MQ_POWER == "balanced" || BuildConfig.MQ_POWER == "eco")) {
+                    mainHandler.post { refreshStoppedLocks() }
+                }
 
-                if (AutoCapturePauseStore.isPaused(applicationContext)) {
+                if (paused) {
                     scheduleAfterPauseIfFinite("WATCHDOG_PAUSE")
                     continue
                 }
@@ -2194,6 +2229,8 @@ class AgentService : Service() {
         cancelPendingNsdReregister()
         synchronized(httpStartLock) {
             serviceActive = false
+            tdg.oculuswirelessadb.capture.ClassroomDisplay.agentActive = false
+            tdg.oculuswirelessadb.capture.ClassroomDisplay.end("agent_destroy")
             httpStartJob?.cancel()
             httpStartJob = null
             AgentManagementState.markHttpStopped()
