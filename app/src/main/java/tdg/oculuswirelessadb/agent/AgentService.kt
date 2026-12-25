@@ -279,6 +279,7 @@ class AgentService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
+                    LessonBatterySession.clear()
                     AgentPowerEventStore.recordScreen(
                         "SCREEN_OFF",
                         SystemClock.elapsedRealtime()

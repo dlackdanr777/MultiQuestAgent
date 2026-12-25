@@ -377,6 +377,14 @@ object AgentStatus {
 
             .put("appLaunchGuard", AppLaunchGuard.toJson())
             .put("lastApp", LastLaunchedAppStore.toDebugJson(appContext))
+            .apply {
+                val lesson = LessonBatterySession.current()
+                val last = optJSONObject("lastApp")
+                if (lesson != null && last != null && last.optBoolean("appOpen") &&
+                    lesson.name == last.optString("packageName")) {
+                    put("lessonActiveSinceMs", lesson.start)
+                }
+            }
             .put("latestOperation", AgentOperationStore.latestJson())
             .put("timestamp", System.currentTimeMillis())
 

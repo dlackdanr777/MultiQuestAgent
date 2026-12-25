@@ -63,6 +63,8 @@ class StoryWingAppStateReceiver : BroadcastReceiver() {
             return
         }
 
+        // Observational only. PAUSED can still leave lastApp.appOpen true.
+        LessonBatterySession.event(packageName, state, android.os.SystemClock.elapsedRealtime())
         when (state) {
             STATE_OPEN -> {
                 LastLaunchedAppStore.markOpen(
