@@ -328,6 +328,10 @@ object AgentStatus {
             .put("streamState", capture.state)
             .put("streamGeneration", capture.streamGeneration)
             .put("encodedFrameCount", capture.encodedFrameCount)
+            .put("encoderCadence",
+                if (capture.state == CaptureStateStore.STATE_RUNNING)
+                    CaptureService.cadenceStatus(capture.streamGeneration) ?: JSONObject.NULL
+                else JSONObject.NULL)
             .put("lastFrameAtMs", capture.lastFrameAtMs)
             .put("frameAgeMs", capture.frameAgeMs)
             .put(

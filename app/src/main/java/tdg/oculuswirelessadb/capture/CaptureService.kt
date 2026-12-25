@@ -1,5 +1,7 @@
 package tdg.oculuswirelessadb.capture
 
+import tdg.oculuswirelessadb.BuildConfig
+import org.json.JSONObject
 import android.app.Activity
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -35,6 +37,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import tdg.oculuswirelessadb.agent.AgentOperationStore
 import tdg.oculuswirelessadb.agent.AutoCapturePauseStore
@@ -47,6 +50,28 @@ import java.util.concurrent.Executors
 class CaptureService : Service() {
 
     companion object {
+        @Volatile
+        private var cadence: EncoderCadence? = null
+
+        internal fun cadenceStatus(generation: Int): JSONObject? {
+            val current = cadence ?: return null
+            if (current.generation != generation || !isServiceAlive || isCleanupInProgress) return null
+            val sample = current.snapshot(SystemClock.elapsedRealtime())
+            if (current !== cadence || sample.target <= 0) return null
+            return JSONObject()
+                .put("generation", generation)
+                .put("profile", BuildConfig.MQ_CADENCE)
+                .put("targetFps", sample.target)
+                .put("cap", sample.cap)
+                .put("outputFps", if (sample.fps >= 0) sample.fps else JSONObject.NULL)
+                .put("outputBuffers", sample.frames)
+                .put("outputSpanMs", sample.spanMs)
+                .put("syncFrames", sample.keys)
+                .put("lastSyncAgeMs", sample.keyAgeMs)
+                .put("periodicDeferred", sample.skipped)
+                .put("periodicSent", sample.requested)
+        }
+
         const val ACTION_START = "tdg.oculuswirelessadb.capture.START"
         const val ACTION_STOP = "tdg.oculuswirelessadb.capture.STOP"
         const val ACTION_REPAIR_TRANSPORT =
@@ -185,6 +210,8 @@ class CaptureService : Service() {
         val pauseGeneration: Long,
         val startReason: String
     ) {
+        val meter = EncoderCadence(streamGeneration)
+
         fun trace(event: String) {
             Log.i(TAG, "captureTrace elapsed=${SystemClock.elapsedRealtime()} " +
                 "op=$operationId lifecycle=$lifecycleGeneration stream=$streamGeneration " +
@@ -439,6 +466,7 @@ class CaptureService : Service() {
                     activeRecoveryGeneration = recoveryGeneration
                     activeStreamGeneration = streamGeneration
                     activeSessionIdentity = identity
+                    cadence = identity.meter
                     identity
                 }
             sessionIdentity.trace("service_start")
@@ -692,13 +720,13 @@ class CaptureService : Service() {
             sessionIdentity.trace("rtsp_started")
 
             val config = selectEncoderConfig()
-            val codec = MediaCodec.createEncoderByType(
+            var codec = MediaCodec.createEncoderByType(
                 MediaFormat.MIMETYPE_VIDEO_AVC
             )
             encoder = codec
             sessionIdentity.trace("codec_selected name=${codec.name}")
 
-            val format = MediaFormat.createVideoFormat(
+            fun encoderFormat(limit: Boolean) = MediaFormat.createVideoFormat(
                 MediaFormat.MIMETYPE_VIDEO_AVC,
                 config.width,
                 config.height
@@ -710,6 +738,7 @@ class CaptureService : Service() {
 
                 setInteger(MediaFormat.KEY_BIT_RATE, config.bitrate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, config.fps)
+                if (limit) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, config.fps.toFloat())
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SECONDS)
 
                 try {
@@ -746,20 +775,40 @@ class CaptureService : Service() {
                 }
             }
 
-            codec.configure(
-                format,
-                null,
-                null,
-                MediaCodec.CONFIGURE_FLAG_ENCODE
-            )
+            // Only retry during initial setup, before creating any VirtualDisplay.
+            fun prepare(limit: Boolean): android.view.Surface {
+                codec.configure(encoderFormat(limit), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                sessionIdentity.trace("configured")
+                val created = codec.createInputSurface()
+                inputSurface = created
+                sessionIdentity.trace("input_surface valid=${created.isValid}")
+                check(created.isValid) { "INVALID_INPUT_SURFACE" }
+                codec.start()
+                return created
+            }
 
-            sessionIdentity.trace("configured")
-            val surface = codec.createInputSurface()
-            inputSurface = surface
-            sessionIdentity.trace("input_surface valid=${surface.isValid}")
-            check(surface.isValid) { "INVALID_INPUT_SURFACE" }
-            codec.start()
+            val limit = BuildConfig.MQ_CADENCE == "full"
+            var cap = if (limit) "requested" else "off"
+            val surface = try {
+                prepare(limit)
+            } catch (failure: RuntimeException) {
+                if (!limit || !isCurrentSession(sessionIdentity) ||
+                    (failure !is IllegalArgumentException && failure !is MediaCodec.CodecException)
+                ) throw failure
+                sessionIdentity.trace("fps_cap_retry cause=${failure.javaClass.simpleName}")
+                codec.release()
+                encoder = null
+                inputSurface?.release()
+                inputSurface = null
+                if (!isCurrentSession(sessionIdentity)) throw failure
+                codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                encoder = codec
+                cap = "fallback"
+                prepare(false)
+            }
+            sessionIdentity.meter.configured(config.fps, cap)
             sessionIdentity.trace("codec_started")
+            sessionIdentity.trace("cadence profile=${BuildConfig.MQ_CADENCE} cap=$cap target=${config.fps}")
 
             val display =
                 mediaProjection.createVirtualDisplay(
@@ -1125,23 +1174,25 @@ class CaptureService : Service() {
                 delay(firstJitter)
             }
 
+            val interval = PERIODIC_KEYFRAME_INTERVAL_MS +
+                deviceJitterMs(PERIODIC_KEYFRAME_JITTER_RANGE_MS)
             while (isActive && isCurrentSession(identity)) {
-                val hasClient = synchronized(rtspClientLock) {
-                    activeRtspClientCount > 0
-                }
-
-                if (!hasClient) {
-                    Log.i(TAG, "Periodic IDR request job stopped: no RTSP clients")
-                    break
-                }
-
-                mainHandler.post {
-                    if (isCurrentSession(identity) && hasActiveRtspClient())
+                // Decide and request on the same thread as other sync requests.
+                val waitMs = withContext(Dispatchers.Main.immediate) {
+                    if (!isCurrentSession(identity) || !hasActiveRtspClient()) {
+                        return@withContext 0L
+                    }
+                    val defer = if (BuildConfig.MQ_CADENCE == "observe") 0L
+                        else identity.meter.deferMs(SystemClock.elapsedRealtime(), interval)
+                    if (defer > 0L) {
+                        defer
+                    } else {
                         requestKeyFrame("periodic_idr_jittered")
+                        interval
+                    }
                 }
-
-                val jitter = deviceJitterMs(PERIODIC_KEYFRAME_JITTER_RANGE_MS)
-                delay(PERIODIC_KEYFRAME_INTERVAL_MS + jitter)
+                if (waitMs <= 0L) break
+                delay(waitMs)
             }
 
             Log.i(TAG, "Periodic IDR request job finished")
@@ -1268,6 +1319,7 @@ class CaptureService : Service() {
                                 server.setConfigData(bytes)
                             } else {
                                 if (firstOutput) sessionIdentity.trace("video bytes=${bytes.size} empty=$emptyPolls")
+                                sessionIdentity.meter.output(SystemClock.elapsedRealtime(), isKeyFrame)
                                 firstOutput = false
                                 if (isKeyFrame && firstKey) {
                                     firstKey = false
@@ -1530,6 +1582,7 @@ class CaptureService : Service() {
             )
 
             lastKeyFrameRequestAtMs = now
+            if (reason == "periodic_idr_jittered") activeSessionIdentity?.meter?.sent()
 
             Log.d(TAG, "IDR keyframe requested. reason=$reason")
         } catch (e: Exception) {

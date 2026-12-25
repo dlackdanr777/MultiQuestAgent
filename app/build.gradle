@@ -3,7 +3,13 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
+def mqCadence = providers.gradleProperty("mq06tProfile").getOrElse("full")
+if (!(mqCadence in ['observe', 'idr', 'full'])) {
+    throw new GradleException("mq06tProfile must be observe, idr or full")
+}
+
 android {
+    buildFeatures { buildConfig = true }
     namespace 'tdg.oculuswirelessadb'
     compileSdk 35
 
@@ -17,6 +23,7 @@ android {
 
     defaultConfig {
         applicationId "tdg.MultiquestAgent"
+        buildConfigField 'String', 'MQ_CADENCE', '"' + mqCadence + '"'
         minSdk 29
         targetSdk 34
 
